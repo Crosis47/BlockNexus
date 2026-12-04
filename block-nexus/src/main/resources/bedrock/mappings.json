@@ -1,0 +1,122 @@
+{
+  "format_version": 2,
+  "items": {
+    "minecraft:arrow": [
+      {
+        "type": "definition",
+        "model": "blocknexus:back_arrow",
+        "bedrock_identifier": "blocknexus:back_arrow",
+        "bedrock_options": {
+          "icon": "blocknexus:back_arrow"
+        }
+      }
+    ],
+    "minecraft:ender_chest": [
+      {
+        "type": "definition",
+        "model": "blocknexus:locked_ender_chest",
+        "bedrock_identifier": "blocknexus:locked_ender_chest",
+        "bedrock_options": {
+          "icon": "blocknexus:locked_ender_chest"
+        }
+      }
+    ],
+    "minecraft:lead": [
+      {
+        "type": "definition",
+        "model": "blocknexus:networked_bins",
+        "bedrock_identifier": "blocknexus:networked_bins",
+        "bedrock_options": {
+          "icon": "blocknexus:networked_bins"
+        }
+      }
+    ],
+    "minecraft:light_gray_stained_glass_pane": [
+      {
+        "type": "definition",
+        "model": "minecraft:light_gray_stained_glass_pane",
+        "bedrock_identifier": "blocknexus:unbound_bin",
+        "bedrock_options": {
+          "icon": "blocknexus:unbound_bin"
+        },
+        "predicate": {
+          "type": "match",
+          "property": "custom_model_data",
+          "value": "blocknexus:unbound_bin",
+          "index": 0
+        },
+        "components": {
+          "minecraft:enchantment_glint_override": true
+        }
+      },
+      {
+        "type": "definition",
+        "model": "minecraft:light_gray_stained_glass_pane",
+        "bedrock_identifier": "blocknexus:locked_bin",
+        "bedrock_options": {
+          "icon": "blocknexus:locked_bin"
+        },
+        "predicate": {
+          "type": "match",
+          "property": "custom_model_data",
+          "value": "blocknexus:locked_bin",
+          "index": 0
+        },
+        "components": {
+          "minecraft:enchantment_glint_override": true
+        }
+      }
+    ],
+    "minecraft:gray_stained_glass_pane": [
+      {
+        "type": "definition",
+        "model": "minecraft:gray_stained_glass_pane",
+        "bedrock_identifier": "blocknexus:locked_archive_bin",
+        "bedrock_options": {
+          "icon": "blocknexus:locked_bin"
+        },
+        "predicate": {
+          "type": "match",
+          "property": "custom_model_data",
+          "value": "blocknexus:locked_bin",
+          "index": 0
+        },
+        "components": {
+          "minecraft:enchantment_glint_override": true
+        }
+      }
+    ],
+    "minecraft:grass_block": [
+      {
+        "type": "definition",
+        "model": "minecraft:grass_block",
+        "bedrock_identifier": "blocknexus:placement_mode",
+        "bedrock_options": {
+          "icon": "blocknexus:placement_mode"
+        },
+        "predicate": {
+          "type": "match",
+          "property": "custom_model_data",
+          "value": "blocknexus:placement_mode",
+          "index": 0
+        }
+      }
+    ],
+    "minecraft:chest": [
+      {
+        "type": "definition",
+        "model": "minecraft:chest",
+        "bedrock_identifier": "blocknexus:withdraw_blocks",
+        "bedrock_options": {
+          "icon": "blocknexus:withdraw_blocks"
+        },
+        "predicate": {
+          "type": "match",
+          "property": "custom_model_data",
+          "value": "blocknexus:withdraw_blocks",
+          "index": 0
+        }
+      }
+    ]
+  }
+}

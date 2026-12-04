@@ -1,0 +1,30 @@
+{
+  "resource_pack_name": "Block Nexus",
+  "texture_name": "atlas.items",
+  "texture_data": {
+    "blocknexus:back_arrow": {
+      "textures": "textures/items/back_arrow"
+    },
+    "blocknexus:locked_ender_chest": {
+      "textures": "textures/items/locked_ender_chest"
+    },
+    "blocknexus:networked_bins": {
+      "textures": "textures/items/networked_bins"
+    },
+    "blocknexus:unbound_bin": {
+      "textures": "textures/items/unbound_bin"
+    },
+    "blocknexus:locked_bin": {
+      "textures": "textures/items/locked_bin"
+    },
+    "blocknexus:placement_mode": {
+      "textures": "textures/items/placement_mode"
+    },
+    "blocknexus:withdraw_blocks": {
+      "textures": "textures/items/withdraw_blocks"
+    },
+    "blocknexus:nexus": {
+      "textures": "textures/items/block_nexus"
+    }
+  }
+}

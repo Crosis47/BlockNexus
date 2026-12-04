@@ -1,0 +1,100 @@
+package com.example.blocknexus;
+
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.UUID;
+
+import static com.example.blocknexus.StorageTestFixture.STONE;
+import static com.example.blocknexus.StorageTestFixture.scalar;
+import static com.example.blocknexus.StorageTestFixture.seal;
+import static org.junit.jupiter.api.Assertions.*;
+
+class StorageMigrationTest {
+    @TempDir
+    Path folder;
+
+    @Test
+    void restartRecoversCommittedAndPendingEntriesOnceAndRetainsTheDataset() throws Exception {
+        var config = new YamlConfiguration();
+        var firstPlugin = StorageTestFixture.plugin(folder, config);
+        var firstDatabase = new StorageDatabase(firstPlugin);
+        Path outboxPath = folder.resolve("transfers");
+        Path state = folder.resolve("storage-state.yml");
+        var firstOutbox = new TransferOutbox(outboxPath);
+        assertNull(StorageMigration.prepare(firstPlugin, firstDatabase, firstOutbox));
+        String originalState = Files.readString(state);
+
+        UUID player = UUID.randomUUID();
+        var deposit = firstOutbox.entry(player, STONE, null, 19, 19, 1, "commit before acknowledgement");
+        seal(firstOutbox, deposit);
+        try (var connection = firstDatabase.openConnection()) {
+            TransferPersistence.commit(connection, firstDatabase.type(), deposit);
+        }
+        seal(firstOutbox, firstOutbox.entry(player, STONE, null, 14, -5, -1, "pending withdrawal"));
+
+        var restartedPlugin = StorageTestFixture.plugin(folder, config);
+        var restartedDatabase = new StorageDatabase(restartedPlugin);
+        var restartedOutbox = new TransferOutbox(outboxPath);
+        assertNull(StorageMigration.prepare(restartedPlugin, restartedDatabase, restartedOutbox));
+        assertTrue(restartedOutbox.ready().isEmpty());
+        assertNull(StorageMigration.prepare(restartedPlugin, restartedDatabase, new TransferOutbox(outboxPath)));
+        assertEquals(originalState, Files.readString(state));
+        try (var connection = restartedDatabase.openConnection()) {
+            assertEquals(14, scalar(connection, "SELECT amount FROM nexus_storage"));
+            assertEquals(19, scalar(connection, "SELECT amount FROM nexus_lifetime_player_totals"));
+            assertEquals(1, scalar(connection, "SELECT COUNT(*) FROM nexus_tracked_items WHERE slot=1"));
+            assertEquals(1, scalar(connection, "SELECT COUNT(*) FROM nexus_transfer_cursors"));
+        }
+    }
+
+    @Test
+    void wrongSqliteEndpointLeavesPendingTransferAndActiveStateForRetry() throws Exception {
+        var config = new YamlConfiguration();
+        var plugin = StorageTestFixture.plugin(folder, config);
+        var source = new StorageDatabase(plugin);
+        var outbox = new TransferOutbox(folder.resolve("transfers"));
+        StorageMigration.prepare(plugin, source, outbox);
+        Path state = folder.resolve("storage-state.yml");
+        String originalState = Files.readString(state);
+        seal(outbox, outbox.entry(UUID.randomUUID(), STONE, null, 6, 6, -1, "pending deposit"));
+
+        config.set("storage.sqlite.file", "incorrect.db");
+        var incorrect = new StorageDatabase(plugin);
+        assertThrows(java.io.IOException.class, () -> StorageMigration.prepare(plugin, incorrect, outbox));
+        assertEquals(originalState, Files.readString(state));
+        assertEquals(1, outbox.ready().size());
+        assertFalse(Files.exists(folder.resolve("incorrect.db")));
+
+        config.set("storage.sqlite.file", "storage.db");
+        StorageMigration.prepare(plugin, new StorageDatabase(plugin), outbox);
+        assertTrue(outbox.ready().isEmpty());
+        try (var connection = source.openConnection()) {
+            assertEquals(6, scalar(connection, "SELECT amount FROM nexus_storage"));
+        }
+    }
+
+    @Test
+    void mismatchedDatasetStopsRestartBeforeReplayingTheOutbox() throws Exception {
+        var config = new YamlConfiguration();
+        var plugin = StorageTestFixture.plugin(folder, config);
+        var database = new StorageDatabase(plugin);
+        var outbox = new TransferOutbox(folder.resolve("transfers"));
+        StorageMigration.prepare(plugin, database, outbox);
+        seal(outbox, outbox.entry(UUID.randomUUID(), STONE, null, 6, 6, -1, "pending deposit"));
+
+        try (var connection = database.openConnection(); var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE blocknexus_dataset SET dataset='" + UUID.randomUUID() + "' WHERE id=1");
+        }
+        SQLException error = assertThrows(SQLException.class, () -> StorageMigration.prepare(plugin, database, outbox));
+        assertTrue(error.getMessage().contains("does not match storage-state.yml"), error.getMessage());
+        assertEquals(1, outbox.ready().size());
+        try (var connection = database.openConnection()) {
+            assertEquals(0, scalar(connection, "SELECT COUNT(*) FROM nexus_storage"));
+        }
+    }
+}

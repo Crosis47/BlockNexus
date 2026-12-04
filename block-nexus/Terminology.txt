@@ -1,0 +1,6 @@
+Block Nexus is the plugin.
+
+A Nexus is the cube used to store, withdraw, and place building blocks.
+A node holds one material.
+A Nexus Node Network combines stock from connected nodes into a network balance. Each member keeps their own node balance.
+A Multidimensional Nexus is a world group that shares storage, nodes, and feature settings.

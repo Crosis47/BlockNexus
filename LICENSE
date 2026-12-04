@@ -1,0 +1,80 @@
+Tome of Echoes All Rights Reserved License
+
+Copyright © 2026 Shraeder. All rights reserved.
+
+All rights in this software are reserved except for the limited permissions
+expressly granted below.
+
+1. Permitted Use
+
+Subject to the terms of this License, you may:
+
+- use this software on public, private, or commercial Minecraft servers;
+- host and run this software as part of a server, network, or hosted server offering; and
+- include exact, unmodified official release files of this software in modpacks,
+	server packs, launcher packs, and similar collections, provided that proper
+	credit is given to the original author.
+
+For this License, "official release files" means complete ready-to-use builds
+published by the author through official distribution channels, including
+Modrinth, GitHub Releases, or the project website.
+
+2. Attribution Requirement
+
+Any permitted distribution or inclusion of this software must preserve all
+copyright notices, attribution notices, and license text included with the
+software.
+
+When this software is included in a modpack, server pack, launcher pack, or
+similar collection, you must give clear credit to Shraeder as the creator of
+Tome of Echoes.
+
+3. Redistribution
+
+You may not redistribute this software as a standalone plugin, mirror, bundle,
+or download offering without prior written permission from the copyright holder,
+except where Section 1 expressly allows inclusion of exact, unmodified official
+release files in packs and similar collections.
+
+4. Restrictions
+
+You may not, without prior written permission from the copyright holder:
+
+- modify, adapt, translate, patch, or create derivative works of this software;
+- create forks, spinoffs, rebrands, ports, or renamed versions of this software;
+- redistribute modified, recompiled, decompiled, reverse-engineered, repackaged,
+	or otherwise altered versions of this software;
+- distribute source-based builds or unofficial builds of this software;
+- sell, sublicense, lease, or distribute this software as a standalone commercial product; or
+- remove, alter, or obscure any copyright notice, attribution, or license text
+	included with this software.
+
+You may charge players for access to a server or gameplay experience that uses
+this software, but you may not sell this software itself as a standalone product.
+
+5. Ownership
+
+This software and all associated intellectual property remain the exclusive
+property of Shraeder. This License grants only the limited rights expressly
+stated above.
+
+6. No Open Source Grant
+
+This License does not grant any right to modify, sublicense, or redistribute
+altered versions of the software. It is not an open source license.
+
+7. Termination
+
+This License terminates automatically upon any material breach of its terms.
+Upon termination, all rights granted under this License cease immediately
+unless reinstated by written permission from the copyright holder.
+
+8. Disclaimer
+
+THIS SOFTWARE IS PROVIDED "AS IS" WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ARISING FROM THE USE OF OR INABILITY TO USE THIS SOFTWARE.

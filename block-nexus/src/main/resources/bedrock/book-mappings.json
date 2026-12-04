@@ -1,0 +1,63 @@
+{
+  "format_version": 2,
+  "items": {
+    "minecraft:recovery_compass": [
+      {
+        "type": "definition",
+        "model": "blocknexus:nexus",
+        "bedrock_identifier": "blocknexus:personal",
+        "bedrock_options": {
+          "icon": "blocknexus:nexus",
+          "display_handheld": true
+        }
+      },
+      {
+        "type": "definition",
+        "model": "blocknexus:nexus",
+        "bedrock_identifier": "blocknexus:personal_attuned",
+        "bedrock_options": {
+          "icon": "blocknexus:nexus",
+          "display_handheld": true
+        },
+        "predicate": {
+          "type": "match",
+          "property": "custom_model_data",
+          "value": "blocknexus:nexus_attuned",
+          "index": 0
+        },
+        "components": {
+          "minecraft:enchantment_glint_override": true
+        }
+      }
+    ],
+    "minecraft:book": [
+      {
+        "type": "definition",
+        "model": "blocknexus:nexus",
+        "bedrock_identifier": "blocknexus:archive",
+        "bedrock_options": {
+          "icon": "blocknexus:nexus",
+          "display_handheld": true
+        }
+      },
+      {
+        "type": "definition",
+        "model": "blocknexus:nexus",
+        "bedrock_identifier": "blocknexus:archive_attuned",
+        "bedrock_options": {
+          "icon": "blocknexus:nexus",
+          "display_handheld": true
+        },
+        "predicate": {
+          "type": "match",
+          "property": "custom_model_data",
+          "value": "blocknexus:nexus_attuned",
+          "index": 0
+        },
+        "components": {
+          "minecraft:enchantment_glint_override": true
+        }
+      }
+    ]
+  }
+}

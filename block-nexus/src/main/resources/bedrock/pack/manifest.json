@@ -1,0 +1,29 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "Block Nexus",
+    "description": "Custom textures for the Block Nexus Plugin.",
+    "uuid": "740d76f9-4e52-47f1-8af8-7eb75ded2c04",
+    "version": [
+      1,
+      0,
+      2
+    ],
+    "min_engine_version": [
+      1,
+      21,
+      0
+    ]
+  },
+  "modules": [
+    {
+      "type": "resources",
+      "uuid": "18af7686-618c-422d-8551-b5301dadff4a",
+      "version": [
+        1,
+        0,
+        2
+      ]
+    }
+  ]
+}

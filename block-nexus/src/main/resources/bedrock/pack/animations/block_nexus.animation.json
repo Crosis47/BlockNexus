@@ -1,0 +1,41 @@
+{
+  "format_version": "1.8.0",
+  "animations": {
+    "animation.blocknexus.first_person": {
+      "loop": true,
+      "bones": {
+        "nexus": {
+          "position": [
+            12.1,
+            13,
+            13.5
+          ],
+          "rotation": [
+            -35.6,
+            -35.3,
+            69.2
+          ],
+          "scale": 2.0
+        }
+      }
+    },
+    "animation.blocknexus.third_person": {
+      "loop": true,
+      "bones": {
+        "nexus": {
+          "position": [
+            0,
+            19,
+            -4
+          ],
+          "rotation": [
+            -20,
+            -32.5,
+            0
+          ],
+          "scale": 0.65
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,109 @@
+name: BlockNexus
+version: ${project.version}
+main: com.example.blocknexus.NexusPlugin
+api-version: 1.21
+description: Store and place building blocks with a Nexus and connect nodes into networks
+author: Shraeder
+softdepend: [Geyser-Spigot, floodgate, Multiverse-Core, Multiverse-NetherPortals, Multiverse-Inventories]
+libraries:
+  - org.xerial:sqlite-jdbc:${sqlite.jdbc.version}
+  - org.mariadb.jdbc:mariadb-java-client:${mariadb.jdbc.version}
+
+commands:
+  nexus:
+    description: Block Nexus player command
+    usage: /nexus <give|leaderboard|cull|sound|recover> ...
+  nexusadmin:
+    description: Block Nexus admin tools
+    usage: /nexusadmin <reload|inspect|set|add|reset|reset-database|merge|world-group> ...
+
+permissions:
+  blocknexus.use:
+    description: Allows opening and using the Nexus
+    default: true
+    children:
+      blocknexus.place: true
+      blocknexus.autodeposit: true
+      blocknexus.void-filter: true
+      blocknexus.upgrade: true
+      blocknexus.upgrade.diamond: true
+      blocknexus.leaderboard: true
+      blocknexus.cull: true
+
+  blocknexus.place:
+    description: Allows placement from Nexus storage
+    default: true
+
+  blocknexus.autodeposit:
+    description: Allows automatic pickup deposits
+    default: true
+
+  blocknexus.void-filter:
+    description: Allows editing and using the Void Filter in permitted world groups
+    default: true
+
+  blocknexus.enderchest:
+    description: Allows opening the Ender Chest shortcut after crafting one in the current world or a world that shares the unlock
+    default: true
+
+  blocknexus.upgrade:
+    description: Allows Nexus upgrades
+    default: true
+
+  blocknexus.upgrade.diamond:
+    description: Allows the Nexus crafting upgrade
+    default: true
+
+  blocknexus.leaderboard:
+    description: Allows viewing the storage leaderboard
+    default: true
+
+  blocknexus.cull:
+    description: Allows toggling pickup overflow culling
+    default: true
+
+  blocknexus.admin.give.self:
+    description: Allows giving yourself a Block Nexus
+    default: op
+
+  blocknexus.admin.give.others:
+    description: Allows giving another player a Block Nexus
+    default: op
+
+  blocknexus.admin.reload:
+    description: Allows reloading Block Nexus
+    default: op
+
+  blocknexus.admin.inspect:
+    description: Allows inspecting player storage
+    default: op
+
+  blocknexus.admin.adjust:
+    description: Allows editing stored block counts
+    default: op
+
+  blocknexus.admin.reset:
+    description: Allows resetting player storage
+    default: op
+
+  blocknexus.admin.reset-database:
+    description: Allows scheduling or cancelling a reset of the Block Nexus database
+    default: op
+
+  blocknexus.admin.world-groups:
+    description: Allows managing Multidimensional Nexus world groups
+    default: op
+
+  blocknexus.admin.bins:
+    description: Allows setting the number of unlocked nodes
+    default: op
+
+  blocknexus.admin.merge:
+    description: Allows copying server-mode storage into player mode
+    default: op
+
+  blocknexus.reload:
+    description: Allows reloading Block Nexus
+    default: op
+    children:
+      blocknexus.admin.reload: true

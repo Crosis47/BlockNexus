@@ -1,0 +1,62 @@
+# =============================================================================
+# Multidimensional Nexus
+# =============================================================================
+#
+# A Multidimensional Nexus is a group of worlds that shares Block Nexus storage,
+# node assignments, and feature settings.
+# List the Overworld once. Its unambiguously linked Nether and End follow automatically.
+# List a dimension explicitly to give it a different group.
+# Worlds without an explicit assignment or an assigned Overworld use the default group.
+# The first listed world stores Ender Chest unlocks. Its linked Overworld takes precedence if listed in this group.
+# Unlocks are unavailable while that anchor is unloaded. See the README for link precedence.
+#
+# Feature settings can restrict access already granted by your permissions plugin.
+#
+# Run /nexusadmin reload after editing this file.
+
+default-world-group: default
+
+world-groups:
+  default:
+    worlds: []
+    allow:
+      use: true
+      place: true
+      autodeposit: true
+      void-filter: true
+      cull: true
+      leaderboard: true
+      upgrade: true
+      upgrade-diamond: true
+
+# ---------------------------------------------------------------------------
+# Example: survival worlds
+# ---------------------------------------------------------------------------
+# survival:
+#   worlds:
+#     - world
+#   allow:
+#     use: true
+#     place: true
+#     autodeposit: true
+#     void-filter: true
+#     cull: true
+#     leaderboard: true
+#     upgrade: true
+#     upgrade-diamond: true
+
+# ---------------------------------------------------------------------------
+# Example: separate resource world group
+# ---------------------------------------------------------------------------
+# resource:
+#   worlds:
+#     - resource_world
+#   allow:
+#     use: true
+#     place: false
+#     autodeposit: false
+#     void-filter: false
+#     cull: false
+#     leaderboard: false
+#     upgrade: false
+#     upgrade-diamond: false

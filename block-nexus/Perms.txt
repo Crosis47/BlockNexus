@@ -1,0 +1,42 @@
+Block Nexus permissions
+
+blocknexus.use (default true)
+  Allows opening and using the Nexus.
+blocknexus.place (default true)
+  Allows placement from Nexus storage.
+blocknexus.autodeposit (default true)
+  Allows automatic pickup deposits.
+blocknexus.enderchest (default true)
+  Allows opening the Ender Chest shortcut after crafting one.
+blocknexus.upgrade (default true)
+  Allows crafting and smithing Nexus upgrades.
+blocknexus.upgrade.diamond (default true)
+  Allows the diamond-block crafting upgrade.
+blocknexus.upgrade.netherite (default true)
+  Allows the netherite smithing upgrade.
+blocknexus.leaderboard (default true)
+  Allows viewing the storage leaderboard.
+blocknexus.cull (default true)
+  Allows toggling pickup overflow culling.
+blocknexus.admin.give.self (default op)
+  Allows giving yourself a Block Nexus.
+blocknexus.admin.give.others (default op)
+  Allows giving another player a Block Nexus.
+blocknexus.admin.reload (default op)
+  Allows reloading Block Nexus.
+blocknexus.admin.inspect (default op)
+  Allows inspecting player storage.
+blocknexus.admin.adjust (default op)
+  Allows editing stored block counts.
+blocknexus.admin.reset (default op)
+  Allows resetting player storage.
+blocknexus.admin.reset-database (default op)
+  Allows scheduling or cancelling a reset of the Block Nexus database.
+blocknexus.admin.world-groups (default op)
+  Allows managing Multidimensional Nexus world groups.
+blocknexus.admin.bins (default op)
+  Allows setting the number of unlocked nodes.
+blocknexus.admin.merge (default op)
+  Allows copying server-mode storage into player mode.
+blocknexus.reload (default op)
+  Allows reloading Block Nexus.

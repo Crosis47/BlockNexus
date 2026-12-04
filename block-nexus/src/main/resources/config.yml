@@ -1,0 +1,158 @@
+# =============================================================================
+# Block Nexus Configuration
+# =============================================================================
+#
+# The plugin can add missing settings during updates without overwriting values
+# that server admins have already changed.
+
+config-version: 10
+
+# =============================================================================
+# Nexus Capacity
+# =============================================================================
+nexus:
+  crafting-recipe:
+    # Use one to three quoted rows of equal width. Spaces are empty slots.
+    # Map each letter to an item ID or a quoted item tag starting with #.
+    # Run /nexusadmin reload after changing the recipe.
+    shape:
+      - "GLG"
+      - "DCD"
+      - "GDG"
+    ingredients:
+      G: GOLD_INGOT
+      L: LAPIS_LAZULI
+      D: COBBLED_DEEPSLATE
+      C: CHEST
+
+  # Maximum blocks each player can store per Node.
+  # For Networked Nodes, the limit applies to each node's own balance.
+  #
+  # -1 or 0: unlimited
+  #  1+    : cap each material at this amount
+  #
+  # When capped, players with culling permission may use /nexus cull to
+  # release picked-up overflow instead of keeping it in inventory/on the ground.
+  blocks-per-bin: -1
+
+  void-filter:
+    # Controls both the filter menu and automatic filtering of pickups.
+    enabled: true
+
+  ender-chest:
+    # Opening and closing the Nexus shortcut can trigger nearby sculk sensors.
+    # Set to false to suppress vibrations and hide the tooltip warning.
+    vibrations: true
+
+  bins:
+    # Number of Nodes a new Nexus starts with in player tracking mode.
+    base: 1
+    # Maximum Nodes a Nexus can unlock.
+    #
+    # The player GUI is built in rows of 9. Large values are supported, but
+    # smaller progression ranges are easier for players and admins to read.
+    max: 18
+
+  upgrades:
+    diamond-block-craft:
+      enabled: true
+      add-bins: 1
+      recipe:
+        # Use one to three quoted rows of equal width. Spaces are empty slots.
+        # Map one slot to NEXUS. Other symbols take item IDs or quoted item tags.
+        # Run /nexusadmin reload after changing the recipe.
+        shape:
+          - "DDD"
+          - "DND"
+          - "DDD"
+        ingredients:
+          D: DIAMOND_BLOCK
+          N: NEXUS
+
+# =============================================================================
+# Node Tracking
+# =============================================================================
+tracking:
+  # Controls how Nexus Nodes decide which blocks they store.
+  #
+  # player: Each player binds their own Nodes by offering block items to
+  #         Unbound Nodes. Recommended for the Block Nexus experience.
+  #
+  # server: Nodes are fixed by tracking.server-bins.materials. Players cannot
+  #         change which material a Node tracks.
+  #
+  # Stored block counts are separated by mode, so switching modes does not
+  # overwrite the other mode's ledger.
+  mode: player
+
+  player-select:
+    # Older configs with a missing or blank tracking.mode are upgraded using
+    # this setting. true selects the player ledger and false selects the server ledger.
+    enabled: true
+
+  server-bins:
+    # Server-mode Node materials.
+    #
+    # In tracking.mode: server, these materials define the Nexus menu nodes and
+    # the block types that can auto-deposit into storage. Use [] for no fixed
+    # Nodes or server-mode auto-deposits. Omit the list to use the defaults.
+    #
+    # In tracking.mode: player, this list is only used as a legacy/default
+    # material set for admin views and migrations.
+    materials:
+      - COBBLESTONE
+      - COBBLED_DEEPSLATE
+      - DIORITE
+
+# =============================================================================
+# Compatibility
+# =============================================================================
+compatibility:
+  # Item types listed here cannot be offered or bound inside the Nexus.
+  #
+  # This is mainly for compatibility with other plugins that represent custom
+  # items using normal Minecraft materials, especially PLAYER_HEAD items.
+  storage-blacklist:
+    - PLAYER_HEAD
+    - TOTEM_OF_UNDYING
+
+# =============================================================================
+# Multidimensional Nexus
+# =============================================================================
+# Define each Multidimensional Nexus in world-groups.yml. It is a group of worlds
+# that shares Block Nexus storage and node assignments.
+# Keep a valid world-groups.yml alongside this file. Block Nexus requires it at startup.
+# Linked Nether and End worlds follow their Overworld's group automatically.
+# Edit world-groups.yml directly or use /nexusadmin world-group to manage world groups.
+
+# =============================================================================
+# Storage
+# =============================================================================
+storage:
+  # sqlite, mysql or mariadb. Restart the server after changing database settings.
+  # Switching types to a different database transfers data on startup. Keep the previous database available.
+  type: sqlite
+
+  sqlite:
+    # SQLite database file stored inside plugins/BlockNexus/.
+    file: storage.db
+
+  mysql:
+    # Create the database and grant access to the configured user first.
+    host: localhost
+    port: 3306
+    database: block_nexus
+    username: block_nexus
+    password: ""
+    # Connector/J modes include VERIFY_IDENTITY, VERIFY_CA, REQUIRED, PREFERRED and DISABLED.
+    ssl-mode: VERIFY_IDENTITY
+
+  mariadb:
+    # Create the database and grant access to the configured user first.
+    host: localhost
+    port: 3306
+    database: block_nexus
+    username: block_nexus
+    password: ""
+    # MariaDB Connector/J modes are verify-full, verify-ca, trust, allow and disable.
+    ssl-mode: verify-full

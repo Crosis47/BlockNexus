@@ -1,0 +1,12 @@
+{
+  "resource_pack_name": "BlockNexus",
+  "texture_name": "atlas.terrain",
+  "texture_data": {
+    "block_nexus_side": {
+      "textures": "textures/blocks/block_nexus_side"
+    },
+    "block_nexus_face": {
+      "textures": "textures/blocks/block_nexus_face"
+    }
+  }
+}
