@@ -1,6 +1,7 @@
 package com.example.blocknexus;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -21,6 +22,51 @@ import static org.mockito.Mockito.mockStatic;
 class StorageManagerTest {
     @TempDir
     Path folder;
+
+    @Test
+    void pendingPlacementRetainsItsLinkedLedgerAcrossModeChanges() throws Exception {
+        var config = new YamlConfiguration();
+        config.set("tracking.mode", "player");
+        var plugin = StorageTestFixture.plugin(folder, config);
+        var database = new StorageDatabase(plugin);
+        var storage = new StorageManager(plugin, database, new TransferOutbox(folder.resolve("transfers")));
+        var player = NexusTrackingManager.TrackingMode.PLAYER;
+        var server = NexusTrackingManager.TrackingMode.SERVER;
+        UUID borrower = UUID.randomUUID();
+        UUID lender = UUID.randomUUID();
+        try {
+            storage.setAmount(player, "builders", lender, "STONE", 8);
+            storage.setAmount(player, "other", borrower, "STONE", 23);
+            storage.setAmount(server, "builders", borrower, "STONE", 31);
+            StorageTestFixture.link(storage.networkedBins(), lender, borrower);
+            var ledger = storage.placementLedger(borrower, "builders", player, org.bukkit.Material.STONE);
+            assertNotNull(ledger.network());
+            assertEquals(8, storage.placementAmount(borrower, ledger));
+            var reserved = storage.reservePlacementUse(borrower, ledger, "pending placement scope");
+            assertNotNull(reserved);
+            config.set("tracking.mode", "server");
+
+            var leave = storage.networkedBins().leave(borrower, ledger.bin(), ledger.network(), () -> true, Runnable::run);
+            assertEquals(NetworkedBins.Status.BUSY, leave.get(2, TimeUnit.SECONDS).status());
+            var settled = storage.settlePlacementUse(reserved, true);
+            settled.committed().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertEquals(-1, storage.getAmount(player, "builders", borrower, "STONE"));
+            assertEquals(8, storage.getAmount(player, "builders", lender, "STONE"));
+            assertEquals(7, storage.placementAmount(borrower, ledger));
+            assertEquals(1, storage.networkedBins().activity(borrower, ledger.bin()).withdrawn());
+            assertEquals(23, storage.getAmount(player, "other", borrower, "STONE"));
+            assertEquals(31, storage.getAmount(server, "builders", borrower, "STONE"));
+
+            var unused = storage.reservePlacementUse(borrower, ledger, "cancelled placement");
+            assertNotNull(unused);
+            assertNull(storage.reservePlacementUse(lender, ledger, "competing linked placement"));
+            assertEquals(0, storage.settlePlacementUse(unused, false).accepted());
+            assertEquals(7, storage.placementAmount(borrower, ledger));
+        } finally {
+            storage.close();
+            assertTrue(storage.databaseWriter().awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
 
     @Test
     void importsLegacyCapacityOnlyAfterACommitAndPreservesExistingScopes() throws Exception {
@@ -45,6 +91,42 @@ class StorageManagerTest {
             assertEquals(7, scalar(connection, "SELECT slots FROM nexus_upgrades WHERE world_group='builders'"));
         } finally {
             storage.close();
+            assertTrue(storage.databaseWriter().awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void bindingSnapshotsKeepWorldScopeAndDistinguishEmptyFromDefault() throws Exception {
+        var plugin = StorageTestFixture.plugin(folder, new YamlConfiguration());
+        var database = new StorageDatabase(plugin);
+        var storage = new StorageManager(plugin, database, new TransferOutbox(folder.resolve("transfers")));
+        var tracking = new NexusTrackingManager(plugin, database, storage.databaseWriter());
+        UUID owner = UUID.randomUUID();
+        try {
+            tracking.setSlotMaterial("default", owner, 1, Material.STONE);
+            tracking.setSlotMaterial("quarry", owner, 1, Material.DIRT);
+            var before = tracking.bindingSnapshot("default", owner);
+            assertEquals(1, tracking.findOfferSlot("default", owner, Material.STONE, 3));
+
+            tracking.setSlotMaterial("default", owner, 1, null);
+            assertNull(tracking.getSlotMaterial("default", owner, 1, Material.GLASS));
+            assertTrue(tracking.getAllSlotMaterials("default", owner).containsKey(1));
+            assertFalse(tracking.hasPlayerBinding("default", owner, Material.STONE, 3));
+            assertTrue(tracking.hasPlayerBinding("quarry", owner, Material.DIRT, 3));
+
+            tracking.clearSlotToDefault("default", owner, 1);
+            assertEquals(Material.GLASS, tracking.getSlotMaterial("default", owner, 1, Material.GLASS));
+            assertTrue(tracking.getAllSlotMaterials("default", owner).isEmpty());
+            assertEquals(Map.of(1, "STONE"), before.bindings());
+            assertTrue(tracking.bindingSnapshot("default", owner).revision() > before.revision());
+
+            storage.databaseWriter().submit(() -> {}).get(5, TimeUnit.SECONDS);
+            var reloaded = new NexusTrackingManager(plugin, database, storage.databaseWriter());
+            assertEquals(Map.of(1, "DIRT"), reloaded.getAllSlotMaterials("quarry", owner));
+            assertTrue(reloaded.getAllSlotMaterials("default", owner).isEmpty());
+        } finally {
+            storage.close();
+            assertTrue(storage.databaseWriter().awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 
@@ -107,6 +189,7 @@ class StorageManagerTest {
                 Map.entry(debt, 5_000_000_000L)), storage.getTopLifetimeDeposits(10));
         } finally {
             storage.close();
+            assertTrue(storage.databaseWriter().awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 
@@ -137,6 +220,7 @@ class StorageManagerTest {
             assertFalse(rows.next());
         } finally {
             storage.close();
+            assertTrue(storage.databaseWriter().awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 
@@ -174,6 +258,7 @@ class StorageManagerTest {
             }
         } finally {
             storage.close();
+            assertTrue(storage.databaseWriter().awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 
@@ -251,16 +336,17 @@ class StorageManagerTest {
             var bins = storage.networkedBins();
             StorageTestFixture.link(bins, builder, partner);
 
-            var unused = storage.reservePlacementUse(builder, STONE, "cancelled native placement");
+            var ledger = storage.placementLedger(builder, STONE.worldGroup(), STONE.mode(), org.bukkit.Material.STONE);
+            var unused = storage.reservePlacementUse(builder, ledger, "cancelled native placement");
             assertNotNull(unused);
-            assertNull(storage.reservePlacementUse(partner, STONE, "overlapping reservation"));
+            assertNull(storage.reservePlacementUse(partner, ledger, "overlapping reservation"));
             var blocked = storage.transfer(partner, STONE, -5, -1, "overlapping withdrawal",
                 amount -> fail("A blocked withdrawal ran its physical effect"));
             assertTrue(blocked.unavailableNow());
             assertEquals(0, storage.settlePlacementUse(unused, false).accepted());
             assertEquals(5, bins.total(partner, STONE));
 
-            var used = storage.reservePlacementUse(builder, STONE, "native placement");
+            var used = storage.reservePlacementUse(builder, ledger, "native placement");
             assertNotNull(used);
             var result = storage.settlePlacementUse(used, true);
             assertEquals(1, result.accepted());

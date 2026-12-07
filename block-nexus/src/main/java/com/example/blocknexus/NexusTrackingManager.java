@@ -6,7 +6,6 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import com.example.blocknexus.NexusPlugin.AdminScope;
 
-import java.io.IOException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -21,7 +20,6 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
 import java.util.function.Predicate;
 
 /**
@@ -43,20 +41,36 @@ public class NexusTrackingManager {
     private final JavaPlugin plugin;
 
     private final StorageDatabase database;
-    private final ExecutorService databaseExecutor;
-    // "world_group|uuid|slot" -> material or EMPTY_MARKER
+    private final StorageDatabase.OrderedWriter databaseExecutor;
     record BindingSnapshot(long revision, Map<Integer, String> bindings) {}
 
-    private final Map<String, Long> bindingRevisions = new HashMap<>();
-    private final Map<String, String> cache = new ConcurrentHashMap<>();
+    private record PlayerWorld(String worldGroup, UUID player) {}
 
-    NexusTrackingManager(JavaPlugin plugin, StorageDatabase database, ExecutorService writer) {
+    private record Bindings(BindingSnapshot snapshot, Map<Integer, Material> materials) {
+        private static final Bindings NONE = of(0L, Map.of());
+
+        static Bindings of(long revision, Map<Integer, String> rows) {
+            Map<Integer, Material> parsed = new HashMap<>();
+            rows.forEach((slot, raw) -> {
+                Material material = boundMaterial(raw);
+                if (material != null) parsed.put(slot, material);
+            });
+            return new Bindings(new BindingSnapshot(revision, Map.copyOf(rows)), Map.copyOf(parsed));
+        }
+
+        Map<Integer, String> rows() {
+            return snapshot.bindings();
+        }
+    }
+
+    private final Map<PlayerWorld, Bindings> cache = new ConcurrentHashMap<>();
+
+    NexusTrackingManager(JavaPlugin plugin, StorageDatabase database, StorageDatabase.OrderedWriter writer) {
         this.plugin = plugin;
         this.database = database;
         this.databaseExecutor = writer;
 
         try (Connection conn = database.openConnection()) {
-            database.configureSqliteConnection(conn);
             ensureSchema(conn, database);
             TransferPersistence.requireTransactionalTables(conn, database.type());
             loadCache(conn);
@@ -155,7 +169,8 @@ public class NexusTrackingManager {
     record LayoutPlan(Map<Integer, String> bindings, Set<String> wouldHide, Set<String> orphaned) {}
 
     int configuredPlayerSlots(int stored) {
-        return NexusCapacity.from(plugin.getConfig()).unlocked(stored);
+        NexusCapacity capacity = plugin instanceof NexusPlugin nexus ? nexus.nodeCapacity() : NexusCapacity.from(plugin.getConfig());
+        return capacity.unlocked(stored);
     }
 
     BindingCheck validateBinding(StorageManager storage, AdminScope scope, UUID target,
@@ -226,19 +241,19 @@ public class NexusTrackingManager {
     }
 
     boolean hasPlayerBinding(String group, UUID target, Material material, int slots) {
+        var materials = bindings(group, target).materials();
         for (int slot = 0; slot < slots; slot++) {
-            if (getSlotMaterial(group, target, slot, null) == material) return true;
+            if (materials.get(slot) == material) return true;
         }
         return false;
     }
 
     Integer findOfferSlot(String group, UUID target, Material material, int slots) {
-        String prefix = cachePrefix(group, target.toString());
+        Bindings bindings = bindings(group, target);
         Integer empty = null;
         for (int slot = 0; slot < slots; slot++) {
-            String raw = cache.get(prefix + slot);
-            if (boundMaterial(raw) == material) return slot;
-            if (empty == null && !hasBinding(raw)) empty = slot;
+            if (bindings.materials().get(slot) == material) return slot;
+            if (empty == null && !hasBinding(bindings.rows().get(slot))) empty = slot;
         }
         return empty;
     }
@@ -324,14 +339,9 @@ public class NexusTrackingManager {
     public Material getSlotMaterial(String worldGroup, UUID uuid, int slot, Material defaultMaterial) {
         if (uuid == null) return defaultMaterial;
 
-        String key = cacheKey(worldGroup, uuid.toString(), slot);
-        String val = cache.get(key);
-
-        if (val == null) return defaultMaterial;
-        if (EMPTY_MARKER.equalsIgnoreCase(val)) return null;
-
-        Material mat = boundMaterial(val);
-        return mat == null ? defaultMaterial : mat;
+        Bindings bindings = bindings(worldGroup, uuid);
+        if (EMPTY_MARKER.equalsIgnoreCase(bindings.rows().get(slot))) return null;
+        return bindings.materials().getOrDefault(slot, defaultMaterial);
     }
 
     public void setSlotMaterial(UUID uuid, int slot, Material material) {
@@ -350,12 +360,13 @@ public class NexusTrackingManager {
     }
 
     void publishTransferBinding(String worldGroup, UUID uuid, int slot, String material) {
-        String previous = cache.put(cacheKey(worldGroup, uuid.toString(), slot), material);
-        if (!material.equals(previous)) markBindingsChanged(worldGroup, uuid);
-    }
-
-    public void clearSlotToDefault(UUID uuid, int slot) {
-        clearSlotToDefault(resolvePlayerWorldGroup(uuid), uuid, slot);
+        cache.compute(playerWorld(worldGroup, uuid), (key, current) -> {
+            Bindings before = current == null ? Bindings.NONE : current;
+            if (material.equals(before.rows().get(slot))) return before;
+            Map<Integer, String> rows = new HashMap<>(before.rows());
+            rows.put(slot, material);
+            return Bindings.of(before.snapshot().revision() + 1, rows);
+        });
     }
 
     public void clearSlotToDefault(String worldGroup, UUID uuid, int slot) {
@@ -363,7 +374,12 @@ public class NexusTrackingManager {
         if (slot < 0) return;
         String uuidStr = uuid.toString();
 
-        if (cache.remove(cacheKey(worldGroup, uuidStr, slot)) != null) markBindingsChanged(worldGroup, uuid);
+        cache.computeIfPresent(playerWorld(worldGroup, uuid), (key, before) -> {
+            if (!before.rows().containsKey(slot)) return before;
+            Map<Integer, String> rows = new HashMap<>(before.rows());
+            rows.remove(slot);
+            return Bindings.of(before.snapshot().revision() + 1, rows);
+        });
         enqueueSqlDelete(worldGroup, uuidStr, slot);
     }
 
@@ -385,10 +401,6 @@ public class NexusTrackingManager {
      * Admin/utility method: returns a snapshot of all explicitly tracked slot materials.
      * EMPTY slots are returned as null.
      */
-    public Map<Integer, String> getAllSlotMaterials(UUID uuid) {
-        return getAllSlotMaterials(resolvePlayerWorldGroup(uuid), uuid);
-    }
-
     public Map<Integer, String> getAllSlotMaterials(String worldGroup, UUID uuid) {
         if (uuid == null) return Map.of();
 
@@ -399,56 +411,16 @@ public class NexusTrackingManager {
     }
 
     BindingSnapshot bindingSnapshot(String worldGroup, UUID uuid) {
-        String prefix = cachePrefix(worldGroup, uuid.toString());
-        Map<Integer, String> bindings = new HashMap<>();
-        cache.forEach((key, material) -> {
-            if (key.startsWith(prefix)) bindings.put(Integer.parseInt(key.substring(prefix.length())), material);
-        });
-        return new BindingSnapshot(bindingRevisions.getOrDefault(prefix, 0L), Map.copyOf(bindings));
+        return bindings(worldGroup, uuid).snapshot();
+    }
+
+    private Bindings bindings(String worldGroup, UUID uuid) {
+        return cache.getOrDefault(playerWorld(worldGroup, uuid), Bindings.NONE);
     }
 
     void publishAdminBindings(String worldGroup, UUID uuid, Map<Integer, String> bindings) {
-        String player = uuid.toString();
-        String prefix = cachePrefix(worldGroup, player);
-        cache.keySet().removeIf(key -> key.startsWith(prefix));
-        bindings.forEach((slot, material) -> cache.put(cacheKey(worldGroup, player, slot), material));
-        markBindingsChanged(worldGroup, uuid);
-    }
-
-    private void markBindingsChanged(String worldGroup, UUID uuid) {
-        bindingRevisions.merge(cachePrefix(worldGroup, uuid.toString()), 1L, Long::sum);
-    }
-
-    public Map<String, Integer> getTrackedMaterialFrequencySnapshot() {
-        Map<String, Integer> counts = new LinkedHashMap<>();
-        for (String material : cache.values()) {
-            if (material == null || EMPTY_MARKER.equalsIgnoreCase(material)) continue;
-            counts.merge(material, 1, Integer::sum);
-        }
-        return counts;
-    }
-
-    public boolean isTracked(UUID uuid, Material material, Map<Integer, Material> defaultSlotMaterialMap) {
-        if (uuid == null || material == null) return false;
-        if (defaultSlotMaterialMap == null || defaultSlotMaterialMap.isEmpty()) return false;
-
-        for (Map.Entry<Integer, Material> entry : defaultSlotMaterialMap.entrySet()) {
-            Integer slot = entry.getKey();
-            Material def = entry.getValue();
-            Material effective = getSlotMaterial(uuid, slot == null ? -1 : slot, def);
-            if (effective == material) return true;
-        }
-        return false;
-    }
-
-    public boolean isTracked(UUID uuid, Material material, int slotCount) {
-        if (uuid == null || material == null) return false;
-        int max = Math.max(0, slotCount);
-        for (int slot = 0; slot < max; slot++) {
-            Material effective = getSlotMaterial(uuid, slot, null);
-            if (effective == material) return true;
-        }
-        return false;
+        cache.compute(playerWorld(worldGroup, uuid), (key, before) ->
+            Bindings.of(before == null ? 1L : before.snapshot().revision() + 1L, bindings));
     }
 
     static void ensureSchema(Connection conn, StorageDatabase database) throws SQLException {
@@ -466,36 +438,38 @@ public class NexusTrackingManager {
     }
 
     private void loadCache(Connection conn) throws SQLException {
-        cache.clear();
+        Map<PlayerWorld, Map<Integer, String>> rows = new HashMap<>();
         try (Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("SELECT uuid, world_group, slot, material FROM nexus_tracked_items")) {
             while (rs.next()) {
-                String uuid = rs.getString(1);
+                UUID uuid = StorageManager.storedPlayerId(rs.getString(1));
                 String worldGroup = rs.getString(2);
                 int slot = rs.getInt(3);
                 String material = rs.getString(4);
                 if (uuid == null || material == null) continue;
-                cache.put(cacheKey(worldGroup, uuid, slot), material);
+                rows.computeIfAbsent(playerWorld(worldGroup, uuid), key -> new HashMap<>()).put(slot, material);
             }
         }
+        rows.forEach((key, bindings) -> cache.put(key, Bindings.of(0L, bindings)));
     }
 
     private void enqueueSqlUpsert(String worldGroup, String uuid, int slot, String material) {
         String worldGroupKey = sanitizeWorldGroupName(worldGroup);
 
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO nexus_tracked_items(uuid, world_group, slot, material) VALUES(?,?,?,?) " +
-                        database.upsert("uuid, world_group, slot", "material")
-                )) {
-                    ps.setString(1, uuid);
-                    ps.setString(2, worldGroupKey);
-                    ps.setInt(3, slot);
-                    ps.setString(4, material);
-                    ps.executeUpdate();
-                }
+            try {
+                databaseExecutor.update(conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO nexus_tracked_items(uuid, world_group, slot, material) VALUES(?,?,?,?) " +
+                            database.upsert("uuid, world_group, slot", "material")
+                    )) {
+                        ps.setString(1, uuid);
+                        ps.setString(2, worldGroupKey);
+                        ps.setInt(3, slot);
+                        ps.setString(4, material);
+                        ps.executeUpdate();
+                    }
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database tracking upsert failed: " + e.getMessage());
             }
@@ -506,16 +480,17 @@ public class NexusTrackingManager {
         String worldGroupKey = sanitizeWorldGroupName(worldGroup);
 
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                try (PreparedStatement ps = conn.prepareStatement(
-                    "DELETE FROM nexus_tracked_items WHERE uuid=? AND world_group=? AND slot=?"
-                )) {
-                    ps.setString(1, uuid);
-                    ps.setString(2, worldGroupKey);
-                    ps.setInt(3, slot);
-                    ps.executeUpdate();
-                }
+            try {
+                databaseExecutor.update(conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM nexus_tracked_items WHERE uuid=? AND world_group=? AND slot=?"
+                    )) {
+                        ps.setString(1, uuid);
+                        ps.setString(2, worldGroupKey);
+                        ps.setInt(3, slot);
+                        ps.executeUpdate();
+                    }
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database tracking delete failed: " + e.getMessage());
             }
@@ -527,27 +502,24 @@ public class NexusTrackingManager {
         String worldGroupKey = sanitizeWorldGroupName(worldGroup);
 
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                try (PreparedStatement ps = conn.prepareStatement(
-                    "DELETE FROM nexus_tracked_items WHERE uuid=? AND world_group=?"
-                )) {
-                    ps.setString(1, uuid);
-                    ps.setString(2, worldGroupKey);
-                    ps.executeUpdate();
-                }
+            try {
+                databaseExecutor.update(conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM nexus_tracked_items WHERE uuid=? AND world_group=?"
+                    )) {
+                        ps.setString(1, uuid);
+                        ps.setString(2, worldGroupKey);
+                        ps.executeUpdate();
+                    }
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database tracking delete-all failed: " + e.getMessage());
             }
         });
     }
 
-    private String cacheKey(String worldGroup, String uuid, int slot) {
-        return sanitizeWorldGroupName(worldGroup) + "|" + uuid + "|" + slot;
-    }
-
-    private String cachePrefix(String worldGroup, String uuid) {
-        return sanitizeWorldGroupName(worldGroup) + "|" + uuid + "|";
+    private PlayerWorld playerWorld(String worldGroup, UUID player) {
+        return new PlayerWorld(sanitizeWorldGroupName(worldGroup), player);
     }
 
     private String resolvePlayerWorldGroup(UUID uuid) {

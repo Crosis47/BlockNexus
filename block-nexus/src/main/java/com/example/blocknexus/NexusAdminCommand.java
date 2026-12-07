@@ -7,7 +7,6 @@ import com.example.blocknexus.StorageManager.AdminStatus;
 import com.example.blocknexus.StorageManager.MergePlan;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
-import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabExecutor;
@@ -15,12 +14,14 @@ import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.entity.Player;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+
+import static com.example.blocknexus.CommandSyntax.filterPrefix;
+import static com.example.blocknexus.CommandSyntax.normalize;
 
 public class NexusAdminCommand implements TabExecutor {
     private static final String PERM_INSPECT = "blocknexus.admin.inspect";
@@ -31,9 +32,10 @@ public class NexusAdminCommand implements TabExecutor {
     private static final String PERM_MERGE = "blocknexus.admin.merge";
     private static final String PERM_WORLD_GROUPS = "blocknexus.admin.world-groups";
     private static final String PERM_RELOAD_ALIAS = "blocknexus.reload";
-    private static final String PERM_LEGACY_RELOAD_ALIAS = "blocknexus.reload";
     private static final long PREVIEW_TTL_MILLIS = 120_000L;
     private static final int MAX_PENDING_MERGE_PREVIEWS = 128;
+    private static final String SCOPE = "[<group> <server|player>]";
+    private static final List<String> DATABASE_RESET_ACTIONS = List.of("confirm", "cancel");
 
     private final NexusPlugin plugin;
     private final NexusAdminGUI gui;
@@ -47,65 +49,102 @@ public class NexusAdminCommand implements TabExecutor {
         Bukkit.getScheduler().runTaskTimer(plugin, this::pruneMergePreviews, 20L, 20L);
     }
 
+    private enum Subcommand implements CommandSyntax.Subcommand {
+        RELOAD(""),
+        INSPECT("<player|uuid> " + SCOPE, "open"),
+        SET("<player|uuid> <material> <amount> " + SCOPE + " [confirm]"),
+        ADD("<player|uuid> <material> <delta> " + SCOPE + " [confirm]"),
+        RESET("<player|uuid> " + SCOPE + " [confirm]"),
+        RESET_DATABASE("[" + String.join("|", DATABASE_RESET_ACTIONS) + "]"),
+        MERGE(List.of("<player|uuid> [group]", "<player|uuid> confirm <group> <code>")),
+        WORLD_GROUP("<" + WorldGroupAction.tokens() + "> ...", "world-groups");
+
+        private final List<String> arguments;
+        private final List<String> aliases;
+
+        Subcommand(String arguments, String... aliases) {
+            this(List.of(arguments), aliases);
+        }
+
+        Subcommand(List<String> arguments, String... aliases) {
+            this.arguments = arguments;
+            this.aliases = List.of(aliases);
+        }
+
+        public List<String> arguments() { return arguments; }
+        public List<String> aliases() { return aliases; }
+    }
+
+    private enum WorldGroupAction implements CommandSyntax.Subcommand {
+        LIST(""),
+        SHOW("<group>"),
+        CREATE("<group>"),
+        DELETE("<group>"),
+        DEFAULT("<group>"),
+        SETGROUP("<world> <group>", "setworld"),
+        CLEARWORLD("<world>"),
+        ALLOW("<group> <feature> <true|false>");
+
+        private final List<String> arguments;
+        private final List<String> aliases;
+
+        WorldGroupAction(String arguments, String... aliases) {
+            this.arguments = List.of(arguments);
+            this.aliases = List.of(aliases);
+        }
+
+        public List<String> arguments() { return arguments; }
+        public List<String> aliases() { return aliases; }
+
+        static String tokens() {
+            return String.join("|", Arrays.stream(values()).map(WorldGroupAction::token).toList());
+        }
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        if (args == null || args.length == 0) {
+        Subcommand sub = args == null || args.length == 0 ? null : CommandSyntax.find(Subcommand.values(), args[0]);
+        if (sub == null) {
             sendUsage(sender);
             return true;
         }
+        return switch (sub) {
+            case RELOAD -> handleReload(sender);
+            case INSPECT -> handleInspect(sender, args);
+            case SET, ADD -> handleAdjustment(sender, args, sub);
+            case RESET -> handleReset(sender, args);
+            case RESET_DATABASE -> handleDatabaseReset(sender, args);
+            case MERGE -> handleMerge(sender, args);
+            case WORLD_GROUP -> handleWorldGroup(sender, args);
+        };
+    }
 
-        String sub = String.valueOf(args[0]).toLowerCase(Locale.ROOT);
-
-        switch (sub) {
-            case "reload":
-                return handleReload(sender);
-            case "inspect":
-            case "open":
-                return handleInspect(sender, args);
-            case "set":
-                return handleAdjustment(sender, args, LedgerAction.SET);
-            case "add":
-                return handleAdjustment(sender, args, LedgerAction.ADD);
-            case "reset":
-                return handleReset(sender, args);
-            case "reset-database":
-                return handleDatabaseReset(sender, args);
-            case "merge":
-                return handleMerge(sender, args);
-            case "world-group":
-            case "world-groups":
-                return handleWorldGroup(sender, args);
-            default:
-                sendUsage(sender);
-                return true;
-        }
+    private boolean canUse(CommandSender sender, Subcommand sub) {
+        return switch (sub) {
+            case RELOAD -> hasReloadPermission(sender);
+            case INSPECT -> sender instanceof Player && sender.hasPermission(PERM_INSPECT);
+            case SET, ADD -> sender.hasPermission(PERM_ADJUST);
+            case RESET -> sender.hasPermission(PERM_RESET);
+            case RESET_DATABASE -> sender.hasPermission(PERM_RESET_DATABASE);
+            case MERGE -> sender.hasPermission(PERM_MERGE);
+            case WORLD_GROUP -> sender.hasPermission(PERM_WORLD_GROUPS);
+        };
     }
 
     private void sendUsage(CommandSender sender) {
         sender.sendMessage("\u00A7dNexusAdmin\u00A77 usage:");
-        sender.sendMessage("\u00A77- /nexusadmin reload");
-        sender.sendMessage("\u00A77- /nexusadmin inspect <player|uuid> [<group> <server|player>]");
-        sender.sendMessage("\u00A77- /nexusadmin set <player|uuid> <material> <amount> [<group> <server|player>] [confirm]");
-        sender.sendMessage("\u00A77- /nexusadmin add <player|uuid> <material> <delta> [<group> <server|player>] [confirm]");
-        sender.sendMessage("\u00A77- /nexusadmin reset <player|uuid> [<group> <server|player>] [confirm]");
-        if (sender.hasPermission(PERM_RESET_DATABASE)) {
-            sender.sendMessage("\u00A77- /nexusadmin reset-database [confirm|cancel]");
-        }
-        sender.sendMessage("\u00A77- /nexusadmin merge <player|uuid> [group]");
-        sender.sendMessage("\u00A77- /nexusadmin merge <player|uuid> confirm <group> <code>");
-        sender.sendMessage("\u00A77- /nexusadmin world-group <list|show|create|delete|default|setgroup|clearworld|allow> ...");
+        Arrays.stream(Subcommand.values()).filter(sub -> canUse(sender, sub))
+            .flatMap(sub -> sub.usage("nexusadmin")).forEach(line -> sender.sendMessage("\u00A77- " + line));
     }
 
     private void sendWorldGroupUsage(CommandSender sender) {
         sender.sendMessage("\u00A7dMultidimensional Nexus\u00A77 usage:");
-        sender.sendMessage("\u00A77- /nexusadmin world-group list");
-        sender.sendMessage("\u00A77- /nexusadmin world-group show <group>");
-        sender.sendMessage("\u00A77- /nexusadmin world-group create <group>");
-        sender.sendMessage("\u00A77- /nexusadmin world-group delete <group>");
-        sender.sendMessage("\u00A77- /nexusadmin world-group default <group>");
-        sender.sendMessage("\u00A77- /nexusadmin world-group setgroup <world> <group>");
-        sender.sendMessage("\u00A77- /nexusadmin world-group clearworld <world>");
-        sender.sendMessage("\u00A77- /nexusadmin world-group allow <group> <use|place|autodeposit|cull|leaderboard|upgrade|upgrade-diamond> <true|false>");
+        Arrays.stream(WorldGroupAction.values()).flatMap(action -> action.usage("nexusadmin world-group"))
+            .forEach(line -> sender.sendMessage("\u00A77- " + line));
+    }
+
+    private static void usage(CommandSender sender, CommandSyntax.Subcommand option, String command) {
+        option.usage(command).forEach(line -> sender.sendMessage("\u00A75Usage: " + line));
     }
 
     private boolean handleReload(CommandSender sender) {
@@ -135,16 +174,13 @@ public class NexusAdminCommand implements TabExecutor {
         }
 
         if (args.length != 2 && args.length != 4) {
-            sender.sendMessage("\u00A75Usage: /nexusadmin inspect <player|uuid> [<group> <server|player>]");
+            usage(sender, Subcommand.INSPECT, "nexusadmin");
             return true;
         }
 
         Player viewer = (Player) sender;
-        UUID targetId = resolveUuid(args[1]);
-        if (targetId == null) {
-            sender.sendMessage("\u00A75Could not resolve player/uuid.");
-            return true;
-        }
+        UUID targetId = resolveUuid(sender, args[1]);
+        if (targetId == null) return true;
 
         AdminScope scope = args.length == 2 ? gui.selectedScope(viewer, targetId) : null;
         if (scope == null) scope = resolveScope(sender, targetId, args, 2, false);
@@ -158,9 +194,9 @@ public class NexusAdminCommand implements TabExecutor {
             return true;
         }
 
-        String action = args.length == 2 ? args[1].toLowerCase(Locale.ROOT) : "";
+        String action = args.length == 2 ? normalize(args[1]) : "";
         boolean confirm = "confirm".equals(action);
-        if (!confirm && !"cancel".equals(action)) {
+        if (!DATABASE_RESET_ACTIONS.contains(action)) {
             sender.sendMessage("\u00A7eThis clears all Block Nexus database data on the next server restart, including balances, node networks, upgrades, settings, lifetime leaderboard totals, audit history and Ender Chest shortcut unlocks.");
             sender.sendMessage("\u00A77Use /nexusadmin reset-database confirm to schedule, or /nexusadmin reset-database cancel to cancel.");
             return true;
@@ -190,27 +226,27 @@ public class NexusAdminCommand implements TabExecutor {
             return true;
         }
 
-        if (args.length < 2) {
+        WorldGroupAction action = args.length < 2 ? null : CommandSyntax.find(WorldGroupAction.values(), args[1]);
+        if (action == null) {
             sendWorldGroupUsage(sender);
             return true;
         }
 
-        String action = String.valueOf(args[1]).toLowerCase(Locale.ROOT);
         switch (action) {
-            case "list":
+            case LIST:
                 sendWorldGroupList(sender);
                 return true;
-            case "show":
+            case SHOW:
                 if (args.length < 3) {
-                    sender.sendMessage("\u00A75Usage: /nexusadmin world-group show <group>");
+                    usage(sender, action, "nexusadmin world-group");
                     return true;
                 }
                 String shownGroup = requireWorldGroup(sender, args[2]);
                 if (shownGroup != null) sendWorldGroupDetails(sender, shownGroup);
                 return true;
-            case "create":
+            case CREATE:
                 if (args.length < 3) {
-                    sender.sendMessage("\u00A75Usage: /nexusadmin world-group create <group>");
+                    usage(sender, action, "nexusadmin world-group");
                     return true;
                 }
                 String createdWorldGroup = args[2];
@@ -225,9 +261,9 @@ public class NexusAdminCommand implements TabExecutor {
                 }
                 sender.sendMessage("\u00A7aCreated Multidimensional Nexus \u00A7f" + createdWorldGroup + "\u00A7a.");
                 return true;
-            case "delete":
+            case DELETE:
                 if (args.length < 3) {
-                    sender.sendMessage("\u00A75Usage: /nexusadmin world-group delete <group>");
+                    usage(sender, action, "nexusadmin world-group");
                     return true;
                 }
                 String deletedWorldGroup = requireWorldGroup(sender, args[2]);
@@ -242,9 +278,9 @@ public class NexusAdminCommand implements TabExecutor {
                 }
                 sender.sendMessage("\u00A7aDeleted Multidimensional Nexus \u00A7f" + deletedWorldGroup + "\u00A7a. Its listed worlds now use automatic grouping.");
                 return true;
-            case "default":
+            case DEFAULT:
                 if (args.length < 3) {
-                    sender.sendMessage("\u00A75Usage: /nexusadmin world-group default <group>");
+                    usage(sender, action, "nexusadmin world-group");
                     return true;
                 }
                 String defaultWorldGroup = requireWorldGroup(sender, args[2]);
@@ -255,10 +291,9 @@ public class NexusAdminCommand implements TabExecutor {
                 }
                 sender.sendMessage("\u00A7aDefault Multidimensional Nexus set to \u00A7f" + defaultWorldGroup + "\u00A7a.");
                 return true;
-            case "setgroup":
-            case "setworld":
+            case SETGROUP:
                 if (args.length < 4) {
-                    sender.sendMessage("\u00A75Usage: /nexusadmin world-group setgroup <world> <group>");
+                    usage(sender, action, "nexusadmin world-group");
                     return true;
                 }
                 String worldName = args[2].trim();
@@ -270,9 +305,9 @@ public class NexusAdminCommand implements TabExecutor {
                 }
                 sender.sendMessage("\u00A7aWorld \u00A7f" + worldName + "\u00A7a now belongs to Multidimensional Nexus \u00A7f" + worldGroupName + "\u00A7a.");
                 return true;
-            case "clearworld":
+            case CLEARWORLD:
                 if (args.length < 3) {
-                    sender.sendMessage("\u00A75Usage: /nexusadmin world-group clearworld <world>");
+                    usage(sender, action, "nexusadmin world-group");
                     return true;
                 }
                 String clearedWorld = args[2].trim();
@@ -282,15 +317,15 @@ public class NexusAdminCommand implements TabExecutor {
                 }
                 sender.sendMessage("\u00A7aWorld \u00A7f" + clearedWorld + "\u00A7a now uses automatic world grouping.");
                 return true;
-            case "allow":
+            case ALLOW:
                 if (args.length < 5) {
-                    sender.sendMessage("\u00A75Usage: /nexusadmin world-group allow <group> <use|place|autodeposit|cull|leaderboard|upgrade|upgrade-diamond> <true|false>");
+                    usage(sender, action, "nexusadmin world-group");
                     return true;
                 }
 
                 String allowWorldGroup = requireWorldGroup(sender, args[2]);
                 if (allowWorldGroup == null) return true;
-                String feature = String.valueOf(args[3]).toLowerCase(Locale.ROOT);
+                String feature = normalize(args[3]);
                 if (!plugin.isKnownWorldGroupFeature(feature)) {
                     sender.sendMessage("\u00A75Unknown world group feature. Use one of: " + String.join(", ", plugin.getKnownWorldGroupFeatures()) + ".");
                     return true;
@@ -309,10 +344,8 @@ public class NexusAdminCommand implements TabExecutor {
 
                 sender.sendMessage("\u00A7aMultidimensional Nexus \u00A7f" + allowWorldGroup + "\u00A7a now has \u00A7f" + feature + "\u00A7a set to \u00A7f" + allowed + "\u00A7a.");
                 return true;
-            default:
-                sendWorldGroupUsage(sender);
-                return true;
         }
+        return true;
     }
 
     private void sendWorldGroupList(CommandSender sender) {
@@ -344,7 +377,7 @@ public class NexusAdminCommand implements TabExecutor {
 
     private Boolean parseBooleanArg(String value) {
         if (value == null) return null;
-        String normalized = value.trim().toLowerCase(Locale.ROOT);
+        String normalized = normalize(value.trim());
         if ("true".equals(normalized)) return Boolean.TRUE;
         if ("false".equals(normalized)) return Boolean.FALSE;
         return null;
@@ -365,24 +398,18 @@ public class NexusAdminCommand implements TabExecutor {
         return String.join(", ", out);
     }
 
-    private boolean handleAdjustment(CommandSender sender, String[] args, LedgerAction action) {
+    private boolean handleAdjustment(CommandSender sender, String[] args, Subcommand action) {
         if (!sender.hasPermission(PERM_ADJUST)) {
             sender.sendMessage("\u00A75You don't have permission to do that.");
             return true;
         }
 
-        String subcommand = action.name().toLowerCase(Locale.ROOT);
         if (!validScopeArguments(args, 4)) {
-            sender.sendMessage("\u00A75Usage: /nexusadmin " + subcommand
-                + " <player|uuid> <material> <" + (action == LedgerAction.SET ? "amount" : "delta")
-                + "> [<group> <server|player>] [confirm]");
+            usage(sender, action, "nexusadmin");
             return true;
         }
-        UUID targetId = resolveUuid(args[1]);
-        if (targetId == null) {
-            sender.sendMessage("\u00A75Could not resolve player/uuid.");
-            return true;
-        }
+        UUID targetId = resolveUuid(sender, args[1]);
+        if (targetId == null) return true;
         AdminScope scope = resolveScope(sender, targetId, args, 4, true);
         if (scope == null) return true;
 
@@ -409,15 +436,15 @@ public class NexusAdminCommand implements TabExecutor {
         if (!reportAdminStatus(sender, storage.adminEditStatus(scope, targetId, name), scope.description())) return true;
         int previous = storage.getAmount(scope.mode(), scope.worldGroup(), targetId, name);
         boolean confirm = args.length == 7;
-        boolean destructive = action == LedgerAction.SET ? Math.max(0, amount) < previous : amount < 0;
+        boolean destructive = action == Subcommand.SET ? Math.max(0, amount) < previous : amount < 0;
         if (destructive || confirm) {
             LedgerChange change = new LedgerChange(action, targetId, scope, name, amount);
-            String effect = (action == LedgerAction.SET ? "Set " + name + " to " + Math.max(0, amount)
+            String effect = (action == Subcommand.SET ? "Set " + name + " to " + Math.max(0, amount)
                 : "Adjust " + name + " by " + amount);
             if (!confirmChange(sender, change, confirm, effect, name + " " + amount)) return true;
         }
 
-        var result = storage.adjustAdminAmount(scope, targetId, name, amount, action == LedgerAction.ADD,
+        var result = storage.adjustAdminAmount(scope, targetId, name, amount, action == Subcommand.ADD,
             action.name(), adminActor(sender));
         if (!reportAdminStatus(sender, result.status(), scope.description())) return true;
         int next = previous + result.deltas().getOrDefault(name, 0);
@@ -432,20 +459,17 @@ public class NexusAdminCommand implements TabExecutor {
             return true;
         }
         if (!validScopeArguments(args, 2)) {
-            sender.sendMessage("\u00A75Usage: /nexusadmin reset <player|uuid> [<group> <server|player>] [confirm]");
+            usage(sender, Subcommand.RESET, "nexusadmin");
             return true;
         }
-        UUID targetId = resolveUuid(args[1]);
-        if (targetId == null) {
-            sender.sendMessage("\u00A75Could not resolve player/uuid.");
-            return true;
-        }
+        UUID targetId = resolveUuid(sender, args[1]);
+        if (targetId == null) return true;
         AdminScope scope = resolveScope(sender, targetId, args, 2, true);
         if (scope == null) return true;
 
         StorageManager storage = plugin.getStorageManager();
         if (!reportAdminStatus(sender, storage.adminEditStatus(scope, targetId, null), scope.description())) return true;
-        LedgerChange change = new LedgerChange(LedgerAction.RESET, targetId, scope, null, 0);
+        LedgerChange change = new LedgerChange(Subcommand.RESET, targetId, scope, null, 0);
         boolean resetBindings = scope.mode() == TrackingMode.PLAYER;
         String effect = resetBindings ? "Clear all balances and node bindings and restore the base node limit"
             : "Clear all balances";
@@ -474,14 +498,14 @@ public class NexusAdminCommand implements TabExecutor {
 
     private static boolean validScopeArguments(String[] args, int scopeIndex) {
         return args.length == scopeIndex || args.length == scopeIndex + 2
-            || (args.length == scopeIndex + 3 && "confirm".equalsIgnoreCase(args[scopeIndex + 2]));
+            || (args.length == scopeIndex + 3 && "confirm".equals(normalize(args[scopeIndex + 2])));
     }
 
     private AdminScope resolveScope(CommandSender sender, UUID targetId, String[] args, int scopeIndex, boolean mutation) {
         if (args.length > scopeIndex) {
             String group = validatedGroup(sender, args[scopeIndex]);
             if (group == null) return null;
-            TrackingMode mode = switch (args[scopeIndex + 1].toLowerCase(Locale.ROOT)) {
+            TrackingMode mode = switch (normalize(args[scopeIndex + 1])) {
                 case "server" -> TrackingMode.SERVER;
                 case "player" -> TrackingMode.PLAYER;
                 default -> null;
@@ -492,7 +516,7 @@ public class NexusAdminCommand implements TabExecutor {
             }
             return new AdminScope(group, mode);
         }
-        Player target = Bukkit.getPlayer(targetId);
+        Player target = plugin.playerIdentities().online(targetId);
         if (target == null || (mutation && plugin.getConfiguredWorldGroupNames().size() > 1)) {
             sender.sendMessage("\u00A75Specify the world group and tracking mode: <group> <server|player>.");
             return null;
@@ -525,20 +549,18 @@ public class NexusAdminCommand implements TabExecutor {
 
         pendingChanges.put(actor, new PendingChange(change, now + PREVIEW_TTL_MILLIS));
         sender.sendMessage("\u00A7e" + effect + " for " + prettyTarget(change.target()) + " (" + change.scope().description() + ").");
-        String command = "/nexusadmin " + change.action().name().toLowerCase(Locale.ROOT) + " " + change.target()
+        String command = "/nexusadmin " + change.action().token() + " " + change.target()
             + (operands.isEmpty() ? "" : " " + operands) + " " + change.scope().arguments() + " confirm";
         sender.sendMessage("\u00A77Confirm within 2 minutes with \u00A7f" + command);
         return false;
     }
 
-    private enum LedgerAction { SET, ADD, RESET }
-
-    private record LedgerChange(LedgerAction action, UUID target, AdminScope scope, String material, int amount) {}
+    private record LedgerChange(Subcommand action, UUID target, AdminScope scope, String material, int amount) {}
 
     private record PendingChange(LedgerChange change, long expiresAt) {}
 
     private boolean handleMerge(CommandSender sender, String[] args) {
-        if (args.length >= 4 && "confirm".equalsIgnoreCase(args[2])) {
+        if (args.length >= 4 && "confirm".equals(normalize(args[2]))) {
             return handleMergeConfirm(sender, args);
         }
         return handleMergePreview(sender, args);
@@ -550,21 +572,18 @@ public class NexusAdminCommand implements TabExecutor {
             return true;
         }
         if (args.length != 2 && args.length != 3) {
-            sender.sendMessage("\u00A75Usage: /nexusadmin merge <player|uuid> [group]");
+            usage(sender, Subcommand.MERGE, "nexusadmin");
             return true;
         }
 
-        UUID targetId = resolveUuid(args[1]);
-        if (targetId == null) {
-            sender.sendMessage("\u00A75Could not resolve player/uuid.");
-            return true;
-        }
+        UUID targetId = resolveUuid(sender, args[1]);
+        if (targetId == null) return true;
 
         String worldGroup;
         if (args.length == 3) {
             worldGroup = validatedGroup(sender, args[2]);
         } else {
-            Player target = Bukkit.getPlayer(targetId);
+            Player target = plugin.playerIdentities().online(targetId);
             if (target == null || plugin.getConfiguredWorldGroupNames().size() > 1) {
                 sender.sendMessage("\u00A75Specify the world group to preview this merge.");
                 return true;
@@ -581,15 +600,12 @@ public class NexusAdminCommand implements TabExecutor {
             return true;
         }
         if (args.length != 5) {
-            sender.sendMessage("\u00A75Usage: /nexusadmin merge <player|uuid> confirm <group> <code>");
+            usage(sender, Subcommand.MERGE, "nexusadmin");
             return true;
         }
 
-        UUID targetId = resolveUuid(args[1]);
-        if (targetId == null) {
-            sender.sendMessage("\u00A75Could not resolve player/uuid.");
-            return true;
-        }
+        UUID targetId = resolveUuid(sender, args[1]);
+        if (targetId == null) return true;
 
         String group = validatedGroup(sender, args[3]);
         if (group == null) return true;
@@ -699,7 +715,7 @@ public class NexusAdminCommand implements TabExecutor {
     }
 
     private boolean validateWorldGroupId(CommandSender sender, String id) {
-        if (NexusPlugin.isValidWorldGroupId(id)) return true;
+        if (NexusConfiguration.isValidWorldGroupId(id)) return true;
         sender.sendMessage("\u00A75Invalid world group ID. Use letters, digits, underscores or hyphens.");
         return false;
     }
@@ -717,56 +733,17 @@ public class NexusAdminCommand implements TabExecutor {
         return groups;
     }
 
-    private UUID resolveUuid(String input) {
-        if (input == null || input.isBlank()) return null;
-        try {
-            UUID uuid = UUID.fromString(input);
-            return uuid.toString().equalsIgnoreCase(input) ? uuid : null;
-        } catch (IllegalArgumentException ignored) {
+    private UUID resolveUuid(CommandSender sender, String input) {
+        PlayerIdentities.Match match = plugin.playerIdentities().resolve(input);
+        if (match.id() == null) {
+            sender.sendMessage(match.ambiguous() ? "\u00A75That player name is ambiguous. Use the player's UUID."
+                : "\u00A75Could not resolve player/uuid. Use an exact known name or UUID.");
         }
-
-        Player online = Bukkit.getPlayerExact(input);
-        if (online != null) return online.getUniqueId();
-
-        // Prefer cached offline players (avoids generating new UUIDs for unknown names).
-        try {
-            java.lang.reflect.Method m = Bukkit.class.getMethod("getOfflinePlayerIfCached", String.class);
-            Object o = m.invoke(null, input);
-            if (o instanceof OfflinePlayer) {
-                OfflinePlayer cached = (OfflinePlayer) o;
-                if (cached.getUniqueId() != null) return cached.getUniqueId();
-            }
-        } catch (Throwable ignored) {
-        }
-
-        try {
-            OfflinePlayer off = Bukkit.getOfflinePlayer(input);
-            if (off != null && (off.isOnline() || off.hasPlayedBefore()) && off.getUniqueId() != null) return off.getUniqueId();
-        } catch (Throwable ignored) {
-        }
-
-        return null;
-    }
-
-    private String resolveName(UUID uuid) {
-        try {
-            Player online = Bukkit.getPlayer(uuid);
-            if (online != null) return online.getName();
-        } catch (Throwable ignored) {
-        }
-
-        try {
-            OfflinePlayer off = Bukkit.getOfflinePlayer(uuid);
-            if (off != null && off.getName() != null) return off.getName();
-        } catch (Throwable ignored) {
-        }
-
-        return uuid == null ? null : uuid.toString();
+        return match.id();
     }
 
     private String prettyTarget(UUID uuid) {
-        String name = resolveName(uuid);
-        return name == null ? String.valueOf(uuid) : name;
+        return plugin.playerIdentities().name(uuid);
     }
 
     private UUID getActorUuid(CommandSender sender) {
@@ -780,8 +757,7 @@ public class NexusAdminCommand implements TabExecutor {
         if (sender == null) return false;
         try {
             return sender.hasPermission(PERM_RELOAD)
-                || sender.hasPermission(PERM_RELOAD_ALIAS)
-                || sender.hasPermission(PERM_LEGACY_RELOAD_ALIAS);
+                || sender.hasPermission(PERM_RELOAD_ALIAS);
         } catch (Throwable ignored) {
             return false;
         }
@@ -789,115 +765,61 @@ public class NexusAdminCommand implements TabExecutor {
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (args == null || args.length == 0) return Collections.emptyList();
+        if (args == null || args.length == 0) return List.of();
+        if (args.length == 1) return CommandSyntax.complete(Subcommand.values(), sub -> canUse(sender, sub), args[0]);
 
-        if (args.length == 1) {
-            List<String> out = new ArrayList<>();
-            if (hasReloadPermission(sender)) {
-                out.add("reload");
-            }
-            if (sender instanceof Player && sender.hasPermission(PERM_INSPECT)) {
-                out.add("inspect");
-                out.add("open");
-            }
-            if (sender.hasPermission(PERM_ADJUST)) {
-                out.add("set");
-                out.add("add");
-            }
-            if (sender.hasPermission(PERM_RESET)) {
-                out.add("reset");
-            }
-            if (sender.hasPermission(PERM_RESET_DATABASE)) {
-                out.add("reset-database");
-            }
-            if (sender.hasPermission(PERM_MERGE)) {
-                out.add("merge");
-            }
-            if (sender.hasPermission(PERM_WORLD_GROUPS)) {
-                out.add("world-group");
-            }
-            return filterPrefix(out, args[0]);
-        }
+        Subcommand sub = CommandSyntax.find(Subcommand.values(), args[0]);
+        if (sub == null || !canUse(sender, sub)) return List.of();
+        return switch (sub) {
+            case WORLD_GROUP -> completeWorldGroup(args);
+            case INSPECT -> args.length == 2 ? plugin.playerIdentities().completeOnline(args[1])
+                : completeScope(args, 2, false);
+            case RESET -> args.length == 2 ? plugin.playerIdentities().completeOnline(args[1])
+                : completeScope(args, 2, true);
+            case RESET_DATABASE -> args.length == 2 ? filterPrefix(DATABASE_RESET_ACTIONS, args[1]) : List.of();
+            case MERGE -> completeMerge(args);
+            case SET, ADD -> switch (args.length) {
+                case 2 -> plugin.playerIdentities().completeOnline(args[1]);
+                case 3 -> completeStorableMaterials(args[2]);
+                default -> completeScope(args, 4, true);
+            };
+            case RELOAD -> List.of();
+        };
+    }
 
-        String sub = String.valueOf(args[0]).toLowerCase(Locale.ROOT);
-        if (("world-group".equals(sub) || "world-groups".equals(sub)) && sender.hasPermission(PERM_WORLD_GROUPS)) {
-            if (args.length == 2) {
-                List<String> out = new ArrayList<>();
-                out.add("list");
-                out.add("show");
-                out.add("create");
-                out.add("delete");
-                out.add("default");
-                out.add("setgroup");
-                out.add("clearworld");
-                out.add("allow");
-                return filterPrefix(out, args[1]);
-            }
+    private List<String> completeWorldGroup(String[] args) {
+        if (args.length == 2) return CommandSyntax.complete(WorldGroupAction.values(), action -> true, args[1]);
+        WorldGroupAction action = CommandSyntax.find(WorldGroupAction.values(), args[1]);
+        if (action == null) return List.of();
+        return switch (action) {
+            case SHOW, DEFAULT, DELETE -> args.length == 3 ? filterPrefix(configuredWorldGroupNames(), args[2]) : List.of();
+            case SETGROUP -> switch (args.length) {
+                case 3 -> completeWorldGroupWorldNames(args[2]);
+                case 4 -> filterPrefix(configuredWorldGroupNames(), args[3]);
+                default -> List.of();
+            };
+            case CLEARWORLD -> args.length == 3 ? completeWorldGroupWorldNames(args[2]) : List.of();
+            case ALLOW -> switch (args.length) {
+                case 3 -> filterPrefix(configuredWorldGroupNames(), args[2]);
+                case 4 -> filterPrefix(plugin.getKnownWorldGroupFeatures(), args[3]);
+                case 5 -> filterPrefix(List.of("true", "false"), args[4]);
+                default -> List.of();
+            };
+            case LIST, CREATE -> List.of();
+        };
+    }
 
-            String action = String.valueOf(args[1]).toLowerCase(Locale.ROOT);
-            if (("show".equals(action) || "default".equals(action) || "delete".equals(action)) && args.length == 3) {
-                return filterPrefix(configuredWorldGroupNames(), args[2]);
-            }
-            if ("setgroup".equals(action) || "setworld".equals(action)) {
-                if (args.length == 3) {
-                    return completeWorldGroupWorldNames(args[2]);
-                }
-                if (args.length == 4) {
-                    return filterPrefix(configuredWorldGroupNames(), args[3]);
-                }
-            }
-            if ("clearworld".equals(action) && args.length == 3) {
-                return completeWorldGroupWorldNames(args[2]);
-            }
-            if ("allow".equals(action)) {
-                if (args.length == 3) {
-                    return filterPrefix(configuredWorldGroupNames(), args[2]);
-                }
-                if (args.length == 4) {
-                    return filterPrefix(plugin.getKnownWorldGroupFeatures(), args[3]);
-                }
-                if (args.length == 5) {
-                    return filterPrefix(java.util.Arrays.asList("true", "false"), args[4]);
-                }
-            }
+    private List<String> completeMerge(String[] args) {
+        if (args.length == 2) return plugin.playerIdentities().completeOnline(args[1]);
+        if (args.length == 3) {
+            List<String> choices = new ArrayList<>(configuredWorldGroupNames());
+            choices.add("confirm");
+            return filterPrefix(choices, args[2]);
         }
-        if (("inspect".equals(sub) || "open".equals(sub)) && args.length == 2
-            && sender instanceof Player && sender.hasPermission(PERM_INSPECT)) {
-            return completeOnlinePlayers(args[1]);
-        }
-        if (("inspect".equals(sub) || "open".equals(sub)) && sender instanceof Player && sender.hasPermission(PERM_INSPECT)) {
-            return completeScope(args, 2, false);
-        }
-        if ("reset".equals(sub) && sender.hasPermission(PERM_RESET)) {
-            if (args.length == 2) return completeOnlinePlayers(args[1]);
-            return completeScope(args, 2, true);
-        }
-        if ("reset-database".equals(sub) && args.length == 2 && sender.hasPermission(PERM_RESET_DATABASE)) {
-            return filterPrefix(List.of("confirm", "cancel"), args[1]);
-        }
-        if ("merge".equals(sub) && args.length == 2 && sender.hasPermission(PERM_MERGE)) {
-            return completeOnlinePlayers(args[1]);
-        }
-        if ("merge".equals(sub) && args.length == 3 && sender.hasPermission(PERM_MERGE)) {
-            List<String> out = new ArrayList<>();
-            out.add("confirm");
-            out.addAll(configuredWorldGroupNames());
-            return filterPrefix(out, args[2]);
-        }
-        if ("merge".equals(sub) && args.length == 4 && sender.hasPermission(PERM_MERGE) && "confirm".equalsIgnoreCase(args[2])) {
+        if (args.length == 4 && "confirm".equals(normalize(args[2]))) {
             return filterPrefix(configuredWorldGroupNames(), args[3]);
         }
-        if (("set".equals(sub) || "add".equals(sub)) && sender.hasPermission(PERM_ADJUST)) {
-            if (args.length == 2) {
-                return completeOnlinePlayers(args[1]);
-            }
-            if (args.length == 3) {
-                return completeStorableMaterials(args[2]);
-            }
-            return completeScope(args, 4, true);
-        }
-
-        return Collections.emptyList();
+        return List.of();
     }
 
     private List<String> completeScope(String[] args, int index, boolean mutation) {
@@ -905,17 +827,6 @@ public class NexusAdminCommand implements TabExecutor {
         if (args.length == index + 2) return filterPrefix(List.of("server", "player"), args[index + 1]);
         if (mutation && args.length == index + 3) return filterPrefix(List.of("confirm"), args[index + 2]);
         return List.of();
-    }
-
-    private List<String> completeOnlinePlayers(String prefix) {
-        List<String> out = new ArrayList<>();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player == null) continue;
-            String name = player.getName();
-            if (name == null || name.isEmpty()) continue;
-            out.add(name);
-        }
-        return filterPrefix(out, prefix);
     }
 
     private List<String> completeStorableMaterials(String prefix) {
@@ -940,21 +851,6 @@ public class NexusAdminCommand implements TabExecutor {
             out.addAll(plugin.getWorldsForWorldGroup(worldGroup));
         }
         return filterPrefix(new ArrayList<>(out), prefix);
-    }
-
-    private List<String> filterPrefix(List<String> values, String prefix) {
-        if (values == null || values.isEmpty()) return Collections.emptyList();
-
-        String needle = prefix == null ? "" : prefix.toLowerCase(Locale.ROOT);
-        List<String> out = new ArrayList<>();
-        for (String value : values) {
-            if (value == null) continue;
-            if (needle.isEmpty() || value.toLowerCase(Locale.ROOT).startsWith(needle)) {
-                out.add(value);
-            }
-        }
-        out.sort(String.CASE_INSENSITIVE_ORDER);
-        return out;
     }
 
     private record MergePreview(MergePlan plan, int maxSlots, String code, long expiresAt) {}

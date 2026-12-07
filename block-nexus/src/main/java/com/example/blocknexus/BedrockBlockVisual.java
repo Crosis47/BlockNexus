@@ -25,7 +25,7 @@ import java.util.List;
 final class BedrockBlockVisual {
     private BedrockBlockVisual() {}
 
-    static void register(NexusPlugin plugin, String attunedMarker) throws ReflectiveOperationException {
+    static Runnable register(NexusPlugin plugin, String attunedMarker) throws ReflectiveOperationException {
         // No world block carries this tag. The preview cube is never a valid placement.
         var support = new LinkedHashMap<String, PlacementConditions.BlockFilterType>();
         support.put("q.any_tag('blocknexus:render_only_support')", PlacementConditions.BlockFilterType.TAG);
@@ -52,15 +52,21 @@ final class BedrockBlockVisual {
         var recoveryCompass = Identifier.of("minecraft:recovery_compass");
         var events = GeyserApi.api().eventBus();
         var owner = EventRegistrar.of(plugin);
-        events.subscribe(owner, GeyserDefineCustomBlocksEvent.class, event -> event.register(cube));
-        events.subscribe(owner, GeyserDefineCustomItemsEvent.class, event -> {
-            event.register(recoveryCompass, personal);
-            event.register(recoveryCompass, personalAttuned);
-            event.register(knowledgeBook, legacy);
-            event.register(book, linked);
-            event.register(book, linkedAttuned);
-            plugin.getLogger().info("Registered the native Bedrock Block Nexus model for current and legacy items.");
-        });
+        try {
+            events.subscribe(owner, GeyserDefineCustomBlocksEvent.class, event -> event.register(cube));
+            events.subscribe(owner, GeyserDefineCustomItemsEvent.class, event -> {
+                event.register(recoveryCompass, personal);
+                event.register(recoveryCompass, personalAttuned);
+                event.register(knowledgeBook, legacy);
+                event.register(book, linked);
+                event.register(book, linkedAttuned);
+                plugin.getLogger().info("Registered the native Bedrock Block Nexus model for current and legacy items.");
+            });
+            return () -> events.unregisterAll(owner);
+        } catch (RuntimeException | LinkageError failure) {
+            events.unregisterAll(owner);
+            throw failure;
+        }
     }
 
     private static CustomItemDefinition itemVisual(String identifier, CustomBlockData cube, String attunedMarker)

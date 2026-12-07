@@ -2,17 +2,19 @@ package com.example.blocknexus;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
-import org.bukkit.OfflinePlayer;
 import org.bukkit.command.*;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
-import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.logging.Level;
+import java.util.stream.Collectors;
+
+import static com.example.blocknexus.CommandSyntax.filterPrefix;
+import static com.example.blocknexus.CommandSyntax.normalize;
 
 public class NexusCommand implements TabExecutor {
     private static final String PERM_GIVE_SELF = "blocknexus.admin.give.self";
@@ -20,37 +22,73 @@ public class NexusCommand implements TabExecutor {
     private static final String PERM_LEADERBOARD = "blocknexus.leaderboard";
     private static final String PERM_CULL = "blocknexus.cull";
     private static final String PERM_SOUND = "blocknexus.use";
+    private enum Subcommand implements CommandSyntax.Subcommand {
+        GIVE("[<player|uuid>]"),
+        LEADERBOARD("[lifetime]"),
+        CULL("[on|off|status]"),
+        SOUND("[on|off|status]", "sounds"),
+        RECOVER("[material]");
+
+        private final List<String> arguments;
+        private final List<String> aliases;
+
+        Subcommand(String arguments, String... aliases) {
+            this.arguments = List.of(arguments);
+            this.aliases = List.of(aliases);
+        }
+
+        public List<String> arguments() { return arguments; }
+        public List<String> aliases() { return aliases; }
+    }
+
+    private enum Toggle implements CommandSyntax.Subcommand {
+        ON("enable", "enabled"),
+        OFF("disable", "disabled"),
+        STATUS;
+
+        private final List<String> aliases;
+
+        Toggle(String... aliases) {
+            this.aliases = List.of(aliases);
+        }
+
+        public List<String> arguments() { return List.of(); }
+        public List<String> aliases() { return aliases; }
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        if (args.length <= 0) {
-            sender.sendMessage("\u00A7dBlock Nexus\u00A77: /nexus give [player] | /nexus leaderboard [lifetime] | /nexus cull [on|off|status] | /nexus sound [on|off|status] | /nexus recover [material]");
+        Subcommand sub = args.length == 0 ? null : CommandSyntax.find(Subcommand.values(), args[0]);
+        if (sub == null) {
+            if (args.length > 0) sender.sendMessage("\u00A75Unknown Nexus command.");
+            String usage = Arrays.stream(Subcommand.values()).filter(option -> canUse(sender, option))
+                .flatMap(option -> option.usage("nexus")).collect(Collectors.joining(" | "));
+            if (!usage.isEmpty()) sender.sendMessage("\u00A7dBlock Nexus\u00A77: " + usage);
             return true;
         }
 
-        String sub = args[0] == null ? "" : args[0].toLowerCase();
+        return switch (sub) {
+            case GIVE -> handleGive(sender, args);
+            case LEADERBOARD -> handleLeaderboard(sender, args);
+            case CULL -> handleCull(sender, args);
+            case SOUND -> handleSound(sender, args);
+            case RECOVER -> handleRecover(sender, args);
+        };
+    }
 
-        if ("give".equals(sub)) {
-            return handleGive(sender, args);
-        }
+    private static boolean canUse(CommandSender sender, Subcommand subcommand) {
+        return switch (subcommand) {
+            case GIVE -> sender.hasPermission(PERM_GIVE_OTHERS)
+                || sender instanceof Player && sender.hasPermission(PERM_GIVE_SELF);
+            case LEADERBOARD -> sender.hasPermission(PERM_LEADERBOARD);
+            case CULL -> sender instanceof Player && sender.hasPermission(PERM_CULL);
+            case SOUND -> sender instanceof Player && sender.hasPermission(PERM_SOUND);
+            case RECOVER -> sender instanceof Player && sender.hasPermission("blocknexus.use");
+        };
+    }
 
-        if ("leaderboard".equals(sub)) {
-            return handleLeaderboard(sender, args);
-        }
-
-        if ("cull".equals(sub)) {
-            return handleCull(sender, args);
-        }
-
-        if ("sound".equals(sub) || "sounds".equals(sub)) {
-            return handleSound(sender, args);
-        }
-
-        if ("recover".equals(sub)) {
-            return handleRecover(sender, args);
-        }
-
-        sender.sendMessage("\u00A75Unknown command. Use /nexus to see available commands.");
-        return true;
+    private static void usage(CommandSender sender, Subcommand sub) {
+        sub.usage("nexus").forEach(line -> sender.sendMessage("\u00A75Usage: " + line));
     }
 
     private boolean handleRecover(CommandSender sender, String[] args) {
@@ -138,25 +176,18 @@ public class NexusCommand implements TabExecutor {
             return true;
         }
 
-        boolean current = plugin.getStorageManager().isSoundEffectsEnabled(player.getUniqueId());
-        String mode = args.length >= 2 && args[1] != null ? args[1].toLowerCase(java.util.Locale.ROOT) : "";
-
-        if ("status".equals(mode)) {
+        boolean current = NexusSounds.isEnabled(player, plugin.getStorageManager());
+        Toggle mode = args.length > 1 ? CommandSyntax.find(Toggle.values(), args[1]) : null;
+        boolean toggle = args.length == 1 || args.length == 2 && normalize(args[1]).isEmpty();
+        if (args.length > 2 || !toggle && mode == null) {
+            usage(sender, Subcommand.SOUND);
+            return true;
+        }
+        if (mode == Toggle.STATUS) {
             sendSoundStatus(player, current);
             return true;
         }
-
-        boolean next;
-        if ("on".equals(mode) || "enable".equals(mode) || "enabled".equals(mode)) {
-            next = true;
-        } else if ("off".equals(mode) || "disable".equals(mode) || "disabled".equals(mode)) {
-            next = false;
-        } else if (mode.isEmpty()) {
-            next = !current;
-        } else {
-            sender.sendMessage("\u00A75Usage: /nexus sound [on|off|status]");
-            return true;
-        }
+        boolean next = toggle ? !current : mode == Toggle.ON;
 
         plugin.getStorageManager().setSoundEffectsEnabled(player.getUniqueId(), next);
         sendSoundStatus(player, next);
@@ -199,24 +230,17 @@ public class NexusCommand implements TabExecutor {
         }
 
         boolean current = plugin.getStorageManager().isCullOverflowEnabled(player.getUniqueId());
-        String mode = args.length >= 2 && args[1] != null ? args[1].toLowerCase(java.util.Locale.ROOT) : "";
-
-        if ("status".equals(mode)) {
+        Toggle mode = args.length > 1 ? CommandSyntax.find(Toggle.values(), args[1]) : null;
+        boolean toggle = args.length == 1 || args.length == 2 && normalize(args[1]).isEmpty();
+        if (args.length > 2 || !toggle && mode == null) {
+            usage(sender, Subcommand.CULL);
+            return true;
+        }
+        if (mode == Toggle.STATUS) {
             sendCullStatus(player, current);
             return true;
         }
-
-        boolean next;
-        if ("on".equals(mode) || "enable".equals(mode) || "enabled".equals(mode)) {
-            next = true;
-        } else if ("off".equals(mode) || "disable".equals(mode) || "disabled".equals(mode)) {
-            next = false;
-        } else if (mode.isEmpty()) {
-            next = !current;
-        } else {
-            sender.sendMessage("\u00A75Usage: /nexus cull [on|off|status]");
-            return true;
-        }
+        boolean next = toggle ? !current : mode == Toggle.ON;
 
         plugin.getStorageManager().setCullOverflowEnabled(player.getUniqueId(), next);
         sendCullStatus(player, next);
@@ -246,9 +270,9 @@ public class NexusCommand implements TabExecutor {
             return true;
         }
 
-        boolean lifetime = args.length == 2 && "lifetime".equalsIgnoreCase(args[1]);
+        boolean lifetime = args.length == 2 && "lifetime".equals(normalize(args[1]));
         if (args.length > 1 && !lifetime) {
-            sender.sendMessage("Usage: /nexus leaderboard [lifetime]");
+            usage(sender, Subcommand.LEADERBOARD);
             return true;
         }
 
@@ -282,176 +306,102 @@ public class NexusCommand implements TabExecutor {
             UUID uuid = entry.getKey();
             long total = entry.getValue();
 
-            OfflinePlayer player = Bukkit.getOfflinePlayer(uuid);
-            String name = player.getName() != null ? player.getName() : uuid.toString();
+            String name = NexusPlugin.getInstance().playerIdentities().name(uuid);
             sender.sendMessage("\u00A7e#" + (i + 1) + " \u00A7a" + name + " \u00A77- \u00A7b" + total);
         }
     }
 
     private boolean handleGive(CommandSender sender, String[] args) {
-        Player target = null;
+        boolean self = args.length == 1;
+        String permission = self ? PERM_GIVE_SELF : PERM_GIVE_OTHERS;
+        if (args.length > 2 || self && !(sender instanceof Player)) {
+            usage(sender, Subcommand.GIVE);
+            return true;
+        }
+        if (!sender.hasPermission(permission)) {
+            sender.sendMessage("\u00A75You don't have permission to do that.");
+            return true;
+        }
 
-        // /nexus give -> self (players only)
-        if (args.length < 2) {
-            if (!(sender instanceof Player)) {
-                sender.sendMessage("\u00A75Console must specify a player: /nexus give <player>");
-                return true;
-            }
-            if (!sender.hasPermission(PERM_GIVE_SELF)) {
-                sender.sendMessage("\u00A75You don't have permission to do that.");
-                return true;
-            }
-            target = (Player) sender;
+        NexusPlugin plugin = NexusPlugin.getInstance();
+        PlayerIdentities identities = plugin.playerIdentities();
+        UUID targetId;
+        if (self) {
+            targetId = ((Player) sender).getUniqueId();
         } else {
-            // /nexus give <player>
-            if (!sender.hasPermission(PERM_GIVE_OTHERS)) {
-                sender.sendMessage("\u00A75You don't have permission to do that.");
+            PlayerIdentities.Match match = identities.resolve(args[1]);
+            if (match.ambiguous()) {
+                sender.sendMessage("\u00A75That player name is ambiguous. Use the player's UUID.");
                 return true;
             }
-
-            String name = args[1];
-            if (name == null || name.isEmpty()) {
-                sender.sendMessage("\u00A75Usage: /nexus give <player>");
-                return true;
-            }
-            target = Bukkit.getPlayerExact(name);
-            if (target == null) {
-                target = Bukkit.getPlayer(name);
-            }
-            if (target == null || !target.isOnline()) {
-                sender.sendMessage("\u00A75That player is not online.");
-                return true;
-            }
+            targetId = match.id();
+        }
+        Player target = identities.online(targetId);
+        if (target == null) {
+            sender.sendMessage("\u00A75Specify the exact name or UUID of a player who is online.");
+            return true;
+        }
+        if (plugin.getNexusGUI().hasNormalNexus(target)) {
+            sender.sendMessage("\u00A7e" + target.getName() + " already carries a \u00A75Block Nexus\u00A7e.");
+            return true;
         }
 
-        // Don't spam duplicates: only block if they already have a normal nexus.
+        ItemStack nexus = plugin.createNexusItemFor(targetId);
+        if (!sender.hasPermission(permission) || sender instanceof Player player && !player.isOnline()) {
+            sender.sendMessage("\u00A75You don't have permission to do that.");
+            return true;
+        }
+        if (identities.online(targetId) != target) {
+            sender.sendMessage("\u00A75That player is no longer online.");
+            return true;
+        }
+
+        boolean dropped;
         try {
-            for (ItemStack stack : target.getInventory().getContents()) {
-                if (!NexusItem.isNexusItem(stack)) continue;
-                sender.sendMessage("\u00A7e" + target.getName() + " already carries a \u00A75Block Nexus\u00A7e.");
-                return true;
+            Map<Integer, ItemStack> leftovers = target.getInventory().addItem(nexus);
+            dropped = !leftovers.isEmpty();
+            if (dropped) {
+                ItemStack remaining = leftovers.get(0);
+                if (remaining == null) return giveFailed(sender);
+                var item = target.getWorld().dropItemNaturally(target.getLocation(), remaining);
+                if (item == null || !item.isValid() || !NexusItem.isNexusItem(item.getItemStack())) return giveFailed(sender);
             }
-        } catch (Throwable ignored) {
+        } catch (RuntimeException failure) {
+            plugin.getLogger().log(Level.WARNING, "Could not deliver a Block Nexus to " + targetId, failure);
+            return giveFailed(sender);
         }
 
-        ItemStack nexus = createNexusFor(target.getUniqueId());
-
-        try {
-            java.util.Map<Integer, ItemStack> leftover = target.getInventory().addItem(nexus);
-            if (!leftover.isEmpty()) {
-                // If inventory is full, drop it at their feet.
-                for (ItemStack rem : leftover.values()) {
-                    if (rem == null) continue;
-                    target.getWorld().dropItemNaturally(target.getLocation(), rem);
-                }
-            }
-        } catch (Throwable ignored) {
-            // Last resort: drop it.
-            try {
-                target.getWorld().dropItemNaturally(target.getLocation(), nexus);
-            } catch (Throwable ignored2) {
-            }
-        }
-
-        target.sendMessage("\u00A7aYou received the \u00A75Block Nexus\u00A7a.");
+        target.sendMessage(dropped ? "\u00A7aYour inventory was full. A Block Nexus was dropped at your feet."
+            : "\u00A7aYou received the \u00A75Block Nexus\u00A7a.");
         target.sendMessage("\u00A77Its nodes listen where the End begins.");
         target.sendMessage("\u00A78\u00A7oShift-left-click to open.");
 
-        if (sender instanceof Player) {
-            if (((Player) sender).getUniqueId().equals(target.getUniqueId())) {
-                sender.sendMessage("\u00A7aNexus given.");
-            } else {
-                sender.sendMessage("\u00A7aGave a Nexus to \u00A7f" + target.getName() + "\u00A7a.");
-            }
-        } else {
-            sender.sendMessage("\u00A7aGave a Nexus to \u00A7f" + target.getName() + "\u00A7a.");
+        if (!(sender instanceof Player player) || !player.getUniqueId().equals(targetId)) {
+            sender.sendMessage(dropped ? "\u00A7aDropped a Nexus at " + target.getName() + "'s feet."
+                : "\u00A7aGave a Nexus to \u00A7f" + target.getName() + "\u00A7a.");
         }
-
         return true;
     }
 
-    private ItemStack createNexusFor(UUID playerId) {
-        return NexusPlugin.getInstance().createNexusItemFor(playerId);
+    private static boolean giveFailed(CommandSender sender) {
+        sender.sendMessage("\u00A75Could not deliver the Block Nexus.");
+        return true;
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (args == null || args.length == 0) return Collections.emptyList();
+        if (args == null || args.length == 0) return List.of();
+        if (args.length == 1) return CommandSyntax.complete(Subcommand.values(), sub -> canUse(sender, sub), args[0]);
 
-        if (args.length == 1) {
-            List<String> out = new ArrayList<>();
-            if (sender.hasPermission(PERM_GIVE_SELF) || sender.hasPermission(PERM_GIVE_OTHERS)) {
-                out.add("give");
-            }
-            if (sender.hasPermission(PERM_LEADERBOARD)) {
-                out.add("leaderboard");
-            }
-            if (sender.hasPermission(PERM_CULL)) {
-                out.add("cull");
-            }
-            if (sender.hasPermission(PERM_SOUND)) {
-                out.add("sound");
-            }
-            if (sender instanceof Player && sender.hasPermission("blocknexus.use")) {
-                out.add("recover");
-            }
-            return filterPrefix(out, args[0]);
-        }
-
-        String sub = args[0] == null ? "" : args[0].toLowerCase(java.util.Locale.ROOT);
-        if ("recover".equals(sub) && args.length == 2 && sender instanceof Player player
-            && player.hasPermission("blocknexus.use")) {
-            NexusPlugin plugin = NexusPlugin.getInstance();
-            if (plugin.isWorldGroupUseAllowed(player)) return filterPrefix(recoveryMaterials(player, plugin), args[1]);
-        }
-        if ("leaderboard".equals(sub) && args.length == 2 && sender.hasPermission(PERM_LEADERBOARD)) {
-            return filterPrefix(List.of("lifetime"), args[1]);
-        }
-        if ("give".equals(sub) && args.length == 2 && sender.hasPermission(PERM_GIVE_OTHERS)) {
-            return completeOnlinePlayers(args[1]);
-        }
-        if ("cull".equals(sub) && args.length == 2 && sender.hasPermission(PERM_CULL)) {
-            List<String> out = new ArrayList<>();
-            out.add("on");
-            out.add("off");
-            out.add("status");
-            return filterPrefix(out, args[1]);
-        }
-
-        if (("sound".equals(sub) || "sounds".equals(sub)) && args.length == 2 && sender.hasPermission(PERM_SOUND)) {
-            List<String> out = new ArrayList<>();
-            out.add("on");
-            out.add("off");
-            out.add("status");
-            return filterPrefix(out, args[1]);
-        }
-
-        return Collections.emptyList();
-    }
-
-    private List<String> completeOnlinePlayers(String prefix) {
-        List<String> out = new ArrayList<>();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player == null) continue;
-            String name = player.getName();
-            if (name == null || name.isEmpty()) continue;
-            out.add(name);
-        }
-        return filterPrefix(out, prefix);
-    }
-
-    private List<String> filterPrefix(List<String> values, String prefix) {
-        if (values == null || values.isEmpty()) return Collections.emptyList();
-
-        String needle = prefix == null ? "" : prefix.toLowerCase(java.util.Locale.ROOT);
-        List<String> out = new ArrayList<>();
-        for (String value : values) {
-            if (value == null) continue;
-            if (needle.isEmpty() || value.toLowerCase(java.util.Locale.ROOT).startsWith(needle)) {
-                out.add(value);
-            }
-        }
-        java.util.Collections.sort(out, String.CASE_INSENSITIVE_ORDER);
-        return out;
+        Subcommand sub = CommandSyntax.find(Subcommand.values(), args[0]);
+        if (args.length != 2 || sub == null || !canUse(sender, sub)) return List.of();
+        NexusPlugin plugin = NexusPlugin.getInstance();
+        return switch (sub) {
+            case GIVE -> sender.hasPermission(PERM_GIVE_OTHERS) ? plugin.playerIdentities().completeOnline(args[1]) : List.of();
+            case LEADERBOARD -> filterPrefix(List.of("lifetime"), args[1]);
+            case CULL, SOUND -> CommandSyntax.complete(Toggle.values(), toggle -> true, args[1]);
+            case RECOVER -> sender instanceof Player player && plugin.isWorldGroupUseAllowed(player)
+                ? filterPrefix(recoveryMaterials(player, plugin), args[1]) : List.of();
+        };
     }
 }

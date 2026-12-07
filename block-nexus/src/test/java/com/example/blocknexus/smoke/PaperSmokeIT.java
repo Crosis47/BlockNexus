@@ -43,7 +43,25 @@ class PaperSmokeIT {
         var plugins = Files.createDirectory(run.resolve("plugins"));
         var pluginData = Files.createDirectory(plugins.resolve("BlockNexus"));
         Files.copy(plugin, plugins.resolve("BlockNexus.jar"));
-        Files.writeString(pluginData.resolve("config.yml"), "tracking:\n  player-select:\n    enabled: true\n");
+        String mysqlMarker = UUID.randomUUID().toString();
+        String mariaDbMarker = UUID.randomUUID().toString();
+        Path configFile = pluginData.resolve("config.yml");
+        String originalConfig = """
+            # Keep this comment in the backup.
+            tracking:
+              player-select:
+                enabled: true
+            storage:
+              type: sqlite
+              mysql:
+                password: "%s"
+              mariadb:
+                password: "%s"
+            """.formatted(mysqlMarker, mariaDbMarker);
+        Files.writeString(configFile, originalConfig);
+        Path olderBackup = pluginData.resolve("config.yml.bak-20000101-000000");
+        String olderContents = "# Existing backup\n";
+        Files.writeString(olderBackup, olderContents);
         Files.writeString(pluginData.resolve("world-groups.yml"), "default-world-group: default\nworld-groups:\n  default: {}\n");
         Files.writeString(pluginData.resolve("resource-packs.yml"), "java:\n  enabled: false\n");
         Path storage = pluginData.resolve("storage.db");
@@ -65,6 +83,7 @@ class PaperSmokeIT {
             server-port=%d
             online-mode=false
             white-list=false
+            difficulty=peaceful
             level-name=smoke-world
             level-type=minecraft:flat
             generator-settings={"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:grass_block","height":1}],"biome":"minecraft:plains","structure_overrides":[]}
@@ -74,9 +93,11 @@ class PaperSmokeIT {
             """.formatted(port));
         Path serverLog = run.resolve("paper.log");
         var command = List.of(java(), "-Xms384M", "-Xmx1G",
+            "-Dblocknexus.test.geyserJar=" + geyser,
             "-Dterminal.jline=false", "-Dterminal.ansi=false",
             "-Dorg.bukkit.plugin.java.LibraryLoader.centralURL=https://repo.maven.apache.org/maven2",
             "-jar", paper.toString(), "nogui");
+        Path upgradeBackup;
         Process server = start(run, serverLog, command);
         try {
             await(serverLog, "For help, type \"help\"", Duration.ofMinutes(3), server);
@@ -85,6 +106,23 @@ class PaperSmokeIT {
             assertFalse(Files.exists(pluginData.resolve("lib")));
             assertTrue(Files.isRegularFile(sqliteJar));
             assertTrue(Files.isRegularFile(mariaDbJar));
+            try (var backups = Files.list(pluginData)) {
+                var newBackups = backups.filter(path -> path.getFileName().toString().startsWith("config.yml.bak-"))
+                    .filter(path -> !path.equals(olderBackup)).toList();
+                assertEquals(1, newBackups.size());
+                upgradeBackup = newBackups.getFirst();
+            }
+            assertTrue(Files.readString(upgradeBackup).equals(originalConfig), "backup must preserve the original config");
+            assertEquals(olderContents, Files.readString(olderBackup));
+            String upgraded = Files.readString(configFile);
+            assertTrue(upgraded.contains(mysqlMarker) && upgraded.contains(mariaDbMarker),
+                "upgrade must preserve inactive backend settings");
+            String startupLog = Files.readString(serverLog);
+            assertTrue(startupLog.contains("Saved a full pre-upgrade config.yml backup as " + upgradeBackup.getFileName()));
+            assertTrue(startupLog.contains("It contains a configured database password."));
+            assertFalse(startupLog.contains(mysqlMarker) || startupLog.contains(mariaDbMarker),
+                "startup log must omit the password values");
+            System.out.println("P3_04_CONFIG_BACKUP_PASS");
             System.out.println("SQLITE_COLD_START_PASS");
             Path clientArgs = clientArguments(run, geyser, port);
             for (int join = 1; join <= 3; join++) {
@@ -98,7 +136,7 @@ class PaperSmokeIT {
                 Process client = start(clientFolder, clientLog, List.of(java(), "@" + clientArgs));
                 try {
                     try {
-                        await(serverLog, marker, Duration.ofSeconds(70), server, client);
+                        await(serverLog, marker, Duration.ofSeconds(join == 1 ? 95 : 70), server, client);
                     } catch (AssertionError failure) {
                         failure.addSuppressed(new AssertionError(logs(clientLog)));
                         throw failure;
@@ -114,32 +152,48 @@ class PaperSmokeIT {
             }
 
             String report = Files.readString(serverLog);
-            for (String marker : List.of("CONFIG_TRANSACTION_PASS", "EMPTY_SERVER_NODES_PASS", "PICKUP_PARTIAL_PASS", "PICKUP_NO_FIT_PASS", "PICKUP_CANCELLED_PASS",
+            for (String marker : List.of("CONFIG_TRANSACTION_PASS", "P3_02_SHORTCUT_ACCESS_PASS", "P3_01_FEEDBACK_PASS", "COMMAND_IDENTITIES_AND_DELIVERY_PASS", "P1_07_JAVA_LAYOUT_PASS", "P1_07_BEDROCK_LAYOUT_PASS", "P1_11_NAVIGATION_PASS",
+                "EMPTY_SERVER_NODES_PASS", "NEXUS_FIRST_PICKUP_PASS", "PICKUP_PARTIAL_PASS", "PICKUP_NO_FIT_PASS", "PICKUP_CANCELLED_PASS",
                 "CUSTODY_DEATH_DROP_PASS", "CUSTODY_KEEP_INVENTORY_PASS", "CUSTODY_LATE_KEEP_PASS",
                 "CUSTODY_CLEARED_KEEP_PASS", "CUSTODY_FULL_INVENTORY_PASS",
                 "CUSTODY_CURSOR_RESTORE_PASS", "CUSTODY_REPLACED_PASS", "CUSTODY_CURSOR_PASS", "CUSTODY_EXTERNAL_PASS",
                 "CUSTODY_LATE_EXTERNAL_PASS", "CUSTODY_CANCELLED_PLAYER_DROP_PASS",
                 "CUSTODY_CANCELLED_DROP_PASS", "CUSTODY_RETRY_PASS", "CUSTODY_JOIN_2_PASS", "CUSTODY_JOIN_3_PASS",
-                "LONG_LEADERBOARD_COMMANDS_PASS", "VOID_FILTER_INACTIVE_PASS", "VOID_FILTER_EXACT_MATCH_PASS",
+                "LONG_LEADERBOARD_COMMANDS_PASS", "VOID_FILTER_INACTIVE_PASS", "VOID_FILTER_EXACT_MATCH_PASS", "VOID_FILTER_MATERIAL_BUCKET_PASS",
                 "VOID_FILTER_LIVE_POLICY_PASS", "VOID_FILTER_SLOW_SAVE_AND_COMPETING_EDITS_PASS",
                 "VOID_FILTER_FAILED_WRITES_PASS", "VOID_FILTER_ROW_CONFLICT_PASS", "VOID_FILTER_SLOW_CLEAR_PASS",
                 "VOID_FILTER_CHANGED_GROUP_PASS", "VOID_FILTER_WRITER_QUEUE_AND_CLOSED_MENU_PASS",
                 "ADMIN_ONLINE_SCOPE_PASS", "ADMIN_OFFLINE_SCOPE_PASS", "ADMIN_RECONNECT_SCOPE_PASS",
                 "ADMIN_MERGE_STALE_AND_REPLAY_PASS", "ADMIN_MERGE_DISCONNECT_PASS",
                 "PERSONAL_MENU_DISPATCH_PASS", "ADMIN_MENU_DISPATCH_PASS", "ADMIN_TRANSFER_QUANTITIES_PASS",
+                "MENU_VALUES_IN_PLACE_PASS", "NETWORK_MENU_GESTURES_PASS",
                 "NEXUS_CREATIVE_GESTURES_PASS", "JAVA_PLAYER_BINDINGS_PASS", "BEDROCK_PLAYER_BINDINGS_PASS",
                 "JAVA_SERVER_BINDINGS_PASS", "BEDROCK_SERVER_BINDINGS_PASS", "ORPHAN_BINDING_RECOVERY_PASS",
                 "BINDING_REPAIR_AND_CAPACITY_PASS", "P1_10_WORLD_LINKS_WITHOUT_MULTIVERSE_PASS", "P1_14_NATIVE_CRAFT_UPGRADES_PASS", "P1_15_CAPACITY_AUTHORITY_PASS", "P1_15_RAISED_BASE_PICKUP_PASS",
-                "P1_15_LINKED_NODE_WARNING_PASS", "NETWORK_INVITE_DECLINE_PASS", "NETWORK_INVITE_RECONNECT_PASS",
+                "P1_15_LINKED_NODE_ACCESS_PASS", "P1_16_PLACEMENT_SCOPE_PASS",
+                "P1_17_PICK_STOCKED_PASS", "P1_17_PICK_EMPTY_PASS", "P1_17_PICK_LOOSE_PASS", "P1_17_PICK_DENIED_PASS",
+                "P1_17_PICK_UNBOUND_PASS", "P1_17_PICK_ENTITY_PASS", "PROJECTION_COALESCED_CUSTODY_PASS", "P1_02_RELOAD_MENUS_AND_TASKS_PASS",
+                "P1_02_RELOAD_PLACEMENT_PASS", "NETWORK_INVITE_DECLINE_PASS", "NETWORK_INVITE_RECONNECT_PASS",
                 "NETWORK_CHANGED_GROUP_PASS", "NETWORK_SLOW_JOIN_TICKS_PASS",
-                "NETWORK_MERGED_ACTIVITY_PASS", "NETWORK_UNAVAILABLE_LEAVE_TICKS_PASS", "NETWORK_LEAVE_RETRY_PASS")) {
+                "NETWORK_MERGED_ACTIVITY_PASS", "MENU_ASYNC_DIRTY_CELLS_PASS", "NETWORK_UNAVAILABLE_LEAVE_TICKS_PASS", "NETWORK_LEAVE_RETRY_PASS")) {
                 assertTrue(report.contains(marker), () -> logs(serverLog));
                 System.out.println(marker);
             }
             assertTrue(Files.readString(run.resolve("client-1.log")).contains("NEXUS_CREATIVE_CLIENT_RESYNC_PASS"),
                 () -> logs(run.resolve("client-1.log"), serverLog));
-            var craftPackets = Files.readAllLines(run.resolve("client-1.log")).stream()
-                .filter(line -> line.startsWith("P1_14_")).toList();
+            var clientPackets = Files.readAllLines(run.resolve("client-1.log"));
+            assertTrue(clientPackets.contains("NEXUS_INSTRUCTIONS_FALLBACK"), () -> logs(run.resolve("client-1.log")));
+            assertEquals(List.of("NEXUS_RECOVERY_LIST GRANITE",
+                    "NEXUS_RECOVERY_LIST POLISHED_GRANITE", "NEXUS_RECOVERY_LIST POLISHED_GRANITE"),
+                clientPackets.stream().filter(line -> line.startsWith("NEXUS_RECOVERY_LIST")).toList(),
+                "Command listings should match the hidden stock, with no listing triggered by the former button");
+            var feedback = clientPackets.stream().filter(line -> line.startsWith("P3_01 ")).toList();
+            assertEquals(List.of("P3_01 BEGIN", "P3_01 PERSONAL minecraft:block.vault.insert_item",
+                    "P3_01 UNLOCK CHAT", "P3_01 UNLOCK CHAT", "P3_01 WORLD minecraft:block.ender_chest.open",
+                    "P3_01 WORLD minecraft:block.ender_chest.close",
+                    "P3_01 FULL", "P3_01 FULL", "P3_01 FULL", "P3_01 CULL", "P3_01 END"),
+                feedback, () -> logs(run.resolve("client-1.log"), serverLog));
+            var craftPackets = clientPackets.stream().filter(line -> line.startsWith("P1_14_")).toList();
             var expectedCraftPackets = new java.util.ArrayList<String>();
             for (String name : List.of("normal", "shift", "full-inventory", "blocked-cursor", "number-key",
                 "blocked-number-key", "drop", "control-drop", "cancelled")) {
@@ -176,6 +230,10 @@ class PaperSmokeIT {
         assertVoidFilterRows(storage);
         System.out.println("VOID_FILTER_RESTART_PASS");
         assertFalse(Files.exists(pluginData.resolve("lib")));
+        assertFalse(Files.readString(warmLog).contains("Saved a full pre-upgrade config.yml backup"),
+            "unchanged config must not create an unnecessary backup");
+        assertTrue(Files.readString(upgradeBackup).equals(originalConfig), "restart must preserve the upgrade backup");
+        assertEquals(olderContents, Files.readString(olderBackup));
         System.out.println("SQLITE_WARM_START_PASS");
 
         Path oldLib = Files.createDirectory(pluginData.resolve("lib"));
@@ -337,6 +395,8 @@ class PaperSmokeIT {
             try {
                 await(serverLog, "P1_10_MULTIVERSE_WORLD_LINKS_PASS", Duration.ofSeconds(85), server, client);
                 assertFalse(Files.readString(serverLog).contains(FAILURE), () -> logs(serverLog, clientLog));
+                assertTrue(Files.readString(serverLog).contains("P3_02_UNLOADED_ANCHOR_PASS"), () -> logs(serverLog));
+                System.out.println("P3_02_UNLOADED_ANCHOR_PASS");
                 System.out.println("P1_10_MULTIVERSE_WORLD_LINKS_PASS");
             } catch (AssertionError failure) {
                 failure.addSuppressed(new AssertionError(logs(clientLog)));

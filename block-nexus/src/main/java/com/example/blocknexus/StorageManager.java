@@ -34,8 +34,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,7 +53,7 @@ public class StorageManager {
             .thenComparing(Map.Entry::getKey);
 
     private final StorageDatabase database;
-    private final ExecutorService databaseExecutor;
+    private final StorageDatabase.OrderedWriter databaseExecutor;
     private final NetworkedBins networkedBins;
     private final TransferOutbox transferOutbox;
     private final DurableTransfers transfers;
@@ -64,13 +62,11 @@ public class StorageManager {
     private final Set<UsePool> changingNetworks = new HashSet<>();
     private final Set<NodeLayout> reservedNetworkLayouts = new HashSet<>();
 
-    // Amounts cache: "mode|world_group|uuid|MATERIAL" -> amount
-    private final Map<String, Long> stockRevisions = new HashMap<>();
-    private final Map<String, Long> slotRevisions = new HashMap<>();
-    private final Map<String, Integer> cache = new ConcurrentHashMap<>();
+    private final Map<LedgerKey, Long> stockRevisions = new ConcurrentHashMap<>();
+    private final Map<NodeLayout, Long> slotRevisions = new ConcurrentHashMap<>();
+    private final Map<LedgerKey, Map<String, Integer>> balances = new ConcurrentHashMap<>();
 
-    // Per-player upgrades cache: "world_group|uuid" -> slots
-    private final Map<String, Integer> upgradeSlotsCache = new ConcurrentHashMap<>();
+    private final Map<NodeLayout, Integer> upgradeSlotsCache = new ConcurrentHashMap<>();
 
     private final Map<UUID, Long> lifetimePlayerTotals = new ConcurrentHashMap<>();
     private final Map<UUID, List<OverdraftNotice>> overdraftNotices = new HashMap<>();
@@ -78,10 +74,37 @@ public class StorageManager {
     // Per-player preferences: "uuid" -> enabled
     private final Map<String, Boolean> cullOverflowCache = new ConcurrentHashMap<>();
     private final Map<String, Boolean> soundEffectsCache = new ConcurrentHashMap<>();
-    private final Map<UUID, Map<Integer, TrashFilterEntry>> trashFilterCache = new HashMap<>();
+    private final Map<UUID, PlayerFilter> trashFilterCache = new HashMap<>();
 
     private final Map<UUID, TrashFilterWrite> trashFilterWrites = new HashMap<>();
     private final Map<UUID, List<ItemStack>> trashFilterReturns = new HashMap<>();
+
+    private static final class PlayerFilter {
+        private final Map<Integer, TrashFilterEntry> slots = new HashMap<>();
+        private final Map<Material, List<TrashFilterEntry>> activeByMaterial = new HashMap<>();
+
+        void set(int slot, TrashFilterEntry entry) {
+            TrashFilterEntry previous = entry == null ? slots.remove(slot) : slots.put(slot, entry);
+            if (previous != null && previous.isActive()) {
+                Material material = previous.sample.getType();
+                List<TrashFilterEntry> samples = activeByMaterial.get(material);
+                samples.remove(previous);
+                if (samples.isEmpty()) activeByMaterial.remove(material);
+            }
+            if (entry != null && entry.isActive()) {
+                activeByMaterial.computeIfAbsent(entry.sample.getType(), ignored -> new ArrayList<>()).add(entry);
+            }
+        }
+
+        boolean matches(ItemStack item) {
+            List<TrashFilterEntry> samples = activeByMaterial.get(item.getType());
+            if (samples == null) return false;
+            for (TrashFilterEntry entry : samples) {
+                if (entry.matches(item)) return true;
+            }
+            return false;
+        }
+    }
 
     record TrashFilterEntry(String materialName, ItemStack sample, byte[] storedSample) {
         @Override
@@ -116,6 +139,7 @@ public class StorageManager {
     }
 
     record OverdraftNotice(UUID id, UUID recipient, UUID departed, String material, int amount) {}
+    record LedgerKey(TrackingMode mode, String worldGroup, UUID player) {}
     private record NodeLayout(String worldGroup, UUID player) {}
     private record UsePool(UUID owner, NetworkedBins.Bin bin) {}
 
@@ -125,7 +149,6 @@ public class StorageManager {
         this.transferOutbox = transferOutbox;
 
         try (Connection conn = database.openConnection()) {
-            database.configureSqliteConnection(conn);
             ensureSchema(conn, database);
             loadCache(conn);
             loadUpgradeCache(conn);
@@ -138,19 +161,13 @@ public class StorageManager {
             throw new IllegalStateException("Failed to initialize " + database.name() + " personal storage: " + e.getMessage(), e);
         }
 
-        databaseExecutor = Executors.newSingleThreadExecutor(r -> {
-            Thread thread = new Thread(r, "BlockNexus-Storage-" + database.name());
-            thread.setDaemon(true);
-            return thread;
-        });
-        transfers = new DurableTransfers(transferOutbox, databaseExecutor, entry -> {
-            try (Connection conn = database.openConnection()) {
-                TransferPersistence.commit(conn, database.type(), entry);
-            }
-        }, plugin.getLogger());
+        databaseExecutor = database.newWriter();
+        transfers = new DurableTransfers(transferOutbox, databaseExecutor,
+            entry -> databaseExecutor.update(conn -> TransferPersistence.commit(conn, database.type(), entry)),
+            plugin.getLogger());
     }
 
-    ExecutorService databaseWriter() {
+    StorageDatabase.OrderedWriter databaseWriter() {
         return databaseExecutor;
     }
 
@@ -259,17 +276,17 @@ public class StorageManager {
     }
 
     private void loadCache(Connection conn) throws SQLException {
-        cache.clear();
+        balances.clear();
         try (Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("SELECT uuid, mode, world_group, material, amount FROM nexus_storage")) {
             while (rs.next()) {
-                String uuid = rs.getString(1);
+                UUID uuid = storedPlayerId(rs.getString(1));
                 String mode = rs.getString(2);
                 String worldGroup = rs.getString(3);
                 String material = rs.getString(4);
                 int amount = rs.getInt(5);
                 if (uuid == null || material == null) continue;
-                cache.put(cacheKey(parseStorageMode(mode), sanitizeWorldGroupName(worldGroup), uuid, material), amount);
+                putBalance(ledgerKey(parseStorageMode(mode), worldGroup, uuid), material, amount);
             }
         }
     }
@@ -279,7 +296,7 @@ public class StorageManager {
         try (Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("SELECT uuid, world_group, slots FROM nexus_upgrades")) {
             while (rs.next()) {
-                String uuid = rs.getString(1);
+                UUID uuid = storedPlayerId(rs.getString(1));
                 String worldGroup = rs.getString(2);
                 int slots = rs.getInt(3);
                 if (uuid == null) continue;
@@ -337,8 +354,7 @@ public class StorageManager {
                     plugin.getLogger().warning("Inactive Void Filter sample for " + player + " at slot " + slot);
                 }
                 // Keep the original database value, including unreadable data, until the player repairs or clears it.
-                trashFilterCache.computeIfAbsent(player, key -> new HashMap<>())
-                    .put(slot, new TrashFilterEntry(materialName, sample, storedSample));
+                publishTrashFilterChange(player, slot, new TrashFilterEntry(materialName, sample, storedSample));
             }
         }
     }
@@ -478,7 +494,7 @@ public class StorageManager {
     DurableTransfers.Result settleCraftUpgrade(DurableTransfers.Observation attempt, boolean delivered) {
         return transfers.finish(attempt, delivered ? 1 : 0, entry -> {
             if (entry.change() == 0) return;
-            String key = upgradeCacheKey(entry.bin().worldGroup(), entry.player().toString());
+            NodeLayout key = upgradeCacheKey(entry.bin().worldGroup(), entry.player());
             upgradeSlotsCache.put(key, entry.balance());
             slotRevisions.merge(key, 1L, Long::sum);
         });
@@ -488,12 +504,28 @@ public class StorageManager {
         transfers.leaveUnconfirmed(attempt);
     }
 
-    DurableTransfers.Observation reservePlacementUse(UUID player, NetworkedBins.Bin bin, String context) {
-        UsePool pool = usePool(player, bin);
+    record PlacementLedger(NetworkedBins.Bin bin, UUID network) {}
+
+    PlacementLedger placementLedger(UUID player, String group, TrackingMode mode, Material material) {
+        var bin = new NetworkedBins.Bin(sanitizeWorldGroupName(group), mode, material.name());
+        return new PlacementLedger(bin, networkedBins.networkId(player, bin));
+    }
+
+    int placementAmount(UUID player, PlacementLedger ledger) {
+        return matchesPlacementLedger(player, ledger) ? networkedBins.available(player, ledger.bin()) : 0;
+    }
+
+    private boolean matchesPlacementLedger(UUID player, PlacementLedger ledger) {
+        return java.util.Objects.equals(ledger.network(), networkedBins.networkId(player, ledger.bin()));
+    }
+
+    DurableTransfers.Observation reservePlacementUse(UUID player, PlacementLedger ledger, String context) {
+        var bin = ledger.bin();
+        UsePool pool = new UsePool(ledger.network() == null ? player : ledger.network(), bin);
         if (databaseExecutor.isShutdown() || reservedUses.containsKey(pool) || changingNetworks.contains(pool)
-            || networkedBins.available(player, bin) < 1) return null;
+            || placementAmount(player, ledger) < 1) return null;
         int remaining = networkedBins.own(player, bin) - 1;
-        var entry = transferOutbox.entry(player, bin, networkedBins.networkId(player, bin), remaining, -1, -1, context);
+        var entry = transferOutbox.entry(player, bin, ledger.network(), remaining, -1, -1, context);
         var reservation = transfers.observe(entry);
         if (reservation != null) reservedUses.put(pool, reservation);
         return reservation;
@@ -515,7 +547,7 @@ public class StorageManager {
         var bin = entry.bin();
         UUID player = entry.player();
         if (entry.change() != 0) {
-            cache.put(cacheKey(bin.mode(), bin.worldGroup(), player.toString(), bin.material()), entry.balance());
+            putBalance(ledgerKey(bin.mode(), bin.worldGroup(), player), bin.material(), entry.balance());
             markStockChanged(bin.mode(), bin.worldGroup(), player);
         }
         if (entry.change() > 0 && entry.adminAudit() == null) lifetimePlayerTotals.merge(player, (long) entry.change(), Long::sum);
@@ -524,18 +556,25 @@ public class StorageManager {
         }
         if (entry.network() != null && entry.change() != 0) {
             networkedBins.publishTransfer(player, bin, entry.change());
+        } else if (entry.change() != 0 || entry.bindingSlot() >= 0) {
+            networkDisplaysChanged(List.of(player), bin.material());
         }
         if ((entry.change() > 0 || entry.adminAudit() != null && entry.change() < 0) && isLiveStorageMode(bin.mode())) {
             notifyStorageChanged(player, bin.worldGroup(), bin.material(), entry.change());
         }
     }
 
-    void networkDisplaysChanged(Collection<UUID> players) {
-        if (plugin instanceof NexusPlugin nexusPlugin) nexusPlugin.updateNetworkedBinDisplays(players);
+    void networkDisplaysChanged(Collection<UUID> players, String material) {
+        if (plugin instanceof NexusPlugin nexusPlugin) nexusPlugin.updateNetworkedBinDisplays(players, material);
     }
 
-    void networkMembershipChanged(List<UUID> players) {
-        networkDisplaysChanged(players);
+    private void stockDisplayChanged(UUID owner, NetworkedBins.Bin bin) {
+        var members = networkedBins.members(owner, bin);
+        networkDisplaysChanged(members.isEmpty() ? List.of(owner) : members, bin.material());
+    }
+
+    void networkMembershipChanged(List<UUID> players, NetworkedBins.Bin bin) {
+        networkDisplaysChanged(players, bin.material());
         if (plugin instanceof NexusPlugin nexusPlugin) {
             for (UUID id : players) {
                 var player = plugin.getServer().getPlayer(id);
@@ -544,21 +583,9 @@ public class StorageManager {
         }
     }
 
-    public int getAmount(NexusTrackingManager.TrackingMode mode, UUID uuid, String material) {
-        return getAmount(mode, resolvePlayerWorldGroup(uuid), uuid, material);
-    }
-
     public int getAmount(NexusTrackingManager.TrackingMode mode, String worldGroup, UUID uuid, String material) {
         if (uuid == null || material == null) return 0;
-        return cache.getOrDefault(cacheKey(mode, worldGroup, uuid.toString(), material), 0);
-    }
-
-    public void setAmount(UUID uuid, String material, int amount) {
-        setAmount(resolveConfiguredStorageMode(), resolvePlayerWorldGroup(uuid), uuid, material, amount);
-    }
-
-    public void setAmount(NexusTrackingManager.TrackingMode mode, UUID uuid, String material, int amount) {
-        setAmount(mode, resolvePlayerWorldGroup(uuid), uuid, material, amount);
+        return balances.getOrDefault(ledgerKey(mode, worldGroup, uuid), Map.of()).getOrDefault(material, 0);
     }
 
     public void setAmount(NexusTrackingManager.TrackingMode mode, String worldGroup, UUID uuid, String material, int amount) {
@@ -575,16 +602,19 @@ public class StorageManager {
                              boolean countDeposit) {
         String worldGroupKey = sanitizeWorldGroupName(worldGroup);
 
-        String key = cacheKey(mode, worldGroupKey, uuid.toString(), material);
-        int prev = cache.getOrDefault(key, 0);
+        LedgerKey key = ledgerKey(mode, worldGroupKey, uuid);
+        int prev = balances.getOrDefault(key, Map.of()).getOrDefault(material, 0);
         if (prev == newAmount) return;
 
-        cache.put(key, newAmount);
-        markStockChanged(mode, worldGroupKey, uuid);
+        putBalance(key, material, newAmount);
+        stockRevisions.merge(key, 1L, Long::sum);
         int delta = (int) Math.clamp((long) newAmount - prev, Integer.MIN_VALUE, Integer.MAX_VALUE);
         int deposited = countDeposit ? Math.max(0, delta) : 0;
         if (deposited > 0) lifetimePlayerTotals.merge(uuid, (long) deposited, Long::sum);
         enqueueSqlUpsert(mode, worldGroupKey, uuid, material, newAmount, deposited);
+        if (isLiveStorageMode(mode) && plugin instanceof NexusPlugin) {
+            stockDisplayChanged(uuid, new NetworkedBins.Bin(worldGroupKey, mode, material));
+        }
 
         // Notify plugin (best-effort) so UI (action bar) can refresh.
         try {
@@ -593,14 +623,6 @@ public class StorageManager {
             }
         } catch (Throwable ignored) {
         }
-    }
-
-    public void addAmount(UUID uuid, String material, int amount) {
-        addAmount(resolveConfiguredStorageMode(), resolvePlayerWorldGroup(uuid), uuid, material, amount);
-    }
-
-    public void addAmount(NexusTrackingManager.TrackingMode mode, UUID uuid, String material, int amount) {
-        addAmount(mode, resolvePlayerWorldGroup(uuid), uuid, material, amount);
     }
 
     public void addAmount(NexusTrackingManager.TrackingMode mode, String worldGroup, UUID uuid, String material, int amount) {
@@ -613,14 +635,6 @@ public class StorageManager {
     /**
      * Admin/utility method: returns all stored materials for the player with amount > 0.
      */
-    public Map<String, Integer> getAllNonZeroAmounts(UUID uuid) {
-        return getAllNonZeroAmounts(resolveConfiguredStorageMode(), resolvePlayerWorldGroup(uuid), uuid);
-    }
-
-    public Map<String, Integer> getAllNonZeroAmounts(NexusTrackingManager.TrackingMode mode, UUID uuid) {
-        return getAllNonZeroAmounts(mode, resolvePlayerWorldGroup(uuid), uuid);
-    }
-
     public Map<String, Integer> getAllNonZeroAmounts(NexusTrackingManager.TrackingMode mode, String worldGroup, UUID uuid) {
         if (uuid == null) return Map.of();
         Map<String, Integer> amounts = scopedBalances(mode, worldGroup, uuid);
@@ -629,16 +643,26 @@ public class StorageManager {
     }
 
     Map<String, Integer> scopedBalances(TrackingMode mode, String worldGroup, UUID target) {
-        String prefix = cachePrefix(mode, worldGroup, target.toString());
-        Map<String, Integer> amounts = new HashMap<>();
-        cache.forEach((key, amount) -> {
-            if (amount != 0 && key.startsWith(prefix)) amounts.put(key.substring(prefix.length()), amount);
-        });
-        return amounts;
+        return new HashMap<>(balances.getOrDefault(ledgerKey(mode, worldGroup, target), Map.of()));
+    }
+
+    private void putBalance(LedgerKey key, String material, int amount) {
+        if (amount == 0) {
+            balances.computeIfPresent(key, (scope, entries) -> {
+                entries.remove(material);
+                return entries.isEmpty() ? null : entries;
+            });
+        } else {
+            balances.compute(key, (scope, current) -> {
+                var entries = current == null ? new ConcurrentHashMap<String, Integer>() : current;
+                entries.put(material, amount);
+                return entries;
+            });
+        }
     }
 
     private void markStockChanged(TrackingMode mode, String worldGroup, UUID target) {
-        stockRevisions.merge(cachePrefix(mode, worldGroup, target.toString()), 1L, Long::sum);
+        stockRevisions.merge(ledgerKey(mode, worldGroup, target), 1L, Long::sum);
     }
 
     public int getUpgradedSlots(UUID uuid) {
@@ -647,13 +671,13 @@ public class StorageManager {
 
     public int getUpgradedSlots(String worldGroup, UUID uuid) {
         if (uuid == null) return 0;
-        return upgradeSlotsCache.getOrDefault(upgradeCacheKey(worldGroup, uuid.toString()), 0);
+        return upgradeSlotsCache.getOrDefault(upgradeCacheKey(worldGroup, uuid), 0);
     }
 
     boolean importLegacySlots(String worldGroup, UUID uuid, int slots) {
         String group = sanitizeWorldGroupName(worldGroup);
         String id = uuid.toString();
-        String key = upgradeCacheKey(group, id);
+        NodeLayout key = upgradeCacheKey(group, uuid);
         if (upgradeSlotsCache.containsKey(key)) return true;
         // The writer can wait for server-thread validation during a network or transfer operation.
         if (transfers.hasPending() || !changingNetworks.isEmpty()) return false;
@@ -682,7 +706,7 @@ public class StorageManager {
 
         String uuidStr = uuid.toString();
         String worldGroupKey = sanitizeWorldGroupName(worldGroup);
-        String key = upgradeCacheKey(worldGroupKey, uuidStr);
+        NodeLayout key = upgradeCacheKey(worldGroupKey, uuid);
         int current = upgradeSlotsCache.getOrDefault(key, 0);
         if (clamped <= current) return;
 
@@ -703,7 +727,7 @@ public class StorageManager {
         int clamped = Math.max(0, slots);
         String uuidStr = uuid.toString();
         String worldGroupKey = sanitizeWorldGroupName(worldGroup);
-        String key = upgradeCacheKey(worldGroupKey, uuidStr);
+        NodeLayout key = upgradeCacheKey(worldGroupKey, uuid);
         int current = upgradeSlotsCache.getOrDefault(key, 0);
         if (current == clamped) return;
 
@@ -743,11 +767,13 @@ public class StorageManager {
     }
 
     TrashFilterEntry getTrashFilterEntry(UUID player, int slot) {
-        return trashFilterCache.getOrDefault(player, Map.of()).get(slot);
+        PlayerFilter filter = trashFilterCache.get(player);
+        return filter == null ? null : filter.slots.get(slot);
     }
 
     boolean matchesTrashFilter(UUID player, ItemStack item) {
-        return trashFilterCache.getOrDefault(player, Map.of()).values().stream().anyMatch(entry -> entry.matches(item));
+        PlayerFilter filter = trashFilterCache.get(player);
+        return filter != null && item != null && filter.matches(item);
     }
 
     boolean isTrashFilterWritePending(UUID player) {
@@ -834,56 +860,49 @@ public class StorageManager {
             sql = "UPDATE nexus_trash_filter SET material=?, item_stack=? WHERE uuid=? AND slot=?" + condition;
         }
 
-        boolean committed = false;
-        try (Connection conn = database.openConnection()) {
-            if (!database.isRemote()) TransferPersistence.configureSqliteTransaction(conn);
-            conn.setAutoCommit(false);
-            try (PreparedStatement statement = conn.prepareStatement(sql)) {
-                int parameter = 1;
-                if (replacement != null) {
-                    statement.setString(parameter++, replacement.materialName());
-                    statement.setString(parameter++, serialized);
-                }
-                statement.setString(parameter++, player.toString());
-                statement.setInt(parameter++, slot);
-                if (expected != null) {
-                    statement.setString(parameter++, expected.materialName());
-                    if (expected.storedSample() != null) statement.setBytes(parameter, expected.storedSample());
-                }
-                if (statement.executeUpdate() != 1) {
-                    conn.rollback();
-                    return TrashFilterResult.CONFLICT;
+        try {
+            return databaseExecutor.query(conn -> {
+                if (!database.isRemote()) TransferPersistence.configureSqliteTransaction(conn);
+                conn.setAutoCommit(false);
+                try (PreparedStatement statement = conn.prepareStatement(sql)) {
+                    int parameter = 1;
+                    if (replacement != null) {
+                        statement.setString(parameter++, replacement.materialName());
+                        statement.setString(parameter++, serialized);
+                    }
+                    statement.setString(parameter++, player.toString());
+                    statement.setInt(parameter++, slot);
+                    if (expected != null) {
+                        statement.setString(parameter++, expected.materialName());
+                        if (expected.storedSample() != null) statement.setBytes(parameter, expected.storedSample());
+                    }
+                    if (statement.executeUpdate() != 1) {
+                        conn.rollback();
+                        return TrashFilterResult.CONFLICT;
+                    }
                 }
                 if (!write.phase.compareAndSet(TrashFilterWrite.Phase.PENDING, TrashFilterWrite.Phase.COMMITTING)) {
                     conn.rollback();
                     return TrashFilterResult.CANCELLED;
                 }
                 conn.commit();
-                committed = true;
-            } catch (SQLException | RuntimeException failure) {
-                if (!committed) {
-                    try {
-                        conn.rollback();
-                    } catch (SQLException rollback) {
-                        failure.addSuppressed(rollback);
-                    }
-                }
-                throw failure;
-            }
+                return TrashFilterResult.COMMITTED;
+            });
         } catch (SQLException | RuntimeException failure) {
             plugin.getLogger().warning("Database Void Filter write failed: " + failure.getMessage());
+            return TrashFilterResult.FAILED;
         }
-        return committed ? TrashFilterResult.COMMITTED : TrashFilterResult.FAILED;
     }
 
     private void publishTrashFilterChange(UUID player, int slot, TrashFilterEntry entry) {
         if (entry != null) {
-            trashFilterCache.computeIfAbsent(player, id -> new HashMap<>()).put(slot, entry);
+            trashFilterCache.computeIfAbsent(player, id -> new PlayerFilter()).set(slot, entry);
             return;
         }
-        Map<Integer, TrashFilterEntry> entries = trashFilterCache.get(player);
-        entries.remove(slot);
-        if (entries.isEmpty()) trashFilterCache.remove(player);
+        PlayerFilter filter = trashFilterCache.get(player);
+        if (filter == null) return;
+        filter.set(slot, null);
+        if (filter.slots.isEmpty()) trashFilterCache.remove(player);
     }
 
     enum AdminStatus {
@@ -933,12 +952,12 @@ public class StorageManager {
             int amount = getAmount(scope.mode(), scope.worldGroup(), target, material);
             amounts = amount == 0 ? Map.of() : Map.of(material, amount);
         }
-        long revision = stockRevisions.getOrDefault(cachePrefix(scope.mode(), scope.worldGroup(), target.toString()), 0L);
+        long revision = stockRevisions.getOrDefault(ledgerKey(scope.mode(), scope.worldGroup(), target), 0L);
         return new AdminStock(scope, revision, Map.copyOf(amounts));
     }
 
     private AdminLayout adminLayout(NexusTrackingManager tracking, String group, UUID target) {
-        long revision = slotRevisions.getOrDefault(upgradeCacheKey(group, target.toString()), 0L);
+        long revision = slotRevisions.getOrDefault(upgradeCacheKey(group, target), 0L);
         return new AdminLayout(revision, getUpgradedSlots(group, target), tracking.bindingSnapshot(group, target));
     }
 
@@ -968,7 +987,7 @@ public class StorageManager {
     }
 
     private void publishLayout(String group, UUID target, LayoutEdit layout) {
-        String key = upgradeCacheKey(group, target.toString());
+        NodeLayout key = upgradeCacheKey(group, target);
         upgradeSlotsCache.put(key, layout.slots());
         slotRevisions.merge(key, 1L, Long::sum);
         layout.tracking().publishAdminBindings(group, target, layout.bindings());
@@ -1077,16 +1096,15 @@ public class StorageManager {
         }
 
         String group = scope.worldGroup();
-        deltas.forEach((material, delta) -> {
-            String key = cacheKey(scope.mode(), group, target.toString(), material);
-            int amount = edit.amounts().getOrDefault(material, 0);
-            if (amount == 0) cache.remove(key);
-            else cache.put(key, amount);
-        });
+        LedgerKey key = ledgerKey(scope.mode(), group, target);
+        deltas.forEach((material, delta) -> putBalance(key, material, edit.amounts().getOrDefault(material, 0)));
         if (!deltas.isEmpty()) markStockChanged(scope.mode(), group, target);
         if (edit.layout() != null) publishLayout(group, target, edit.layout());
         if (isLiveStorageMode(scope.mode())) {
-            deltas.forEach((material, delta) -> notifyStorageChanged(target, group, material, delta));
+            deltas.forEach((material, delta) -> {
+                stockDisplayChanged(target, new NetworkedBins.Bin(group, scope.mode(), material));
+                notifyStorageChanged(target, group, material, delta);
+            });
         }
         return new AdminResult(AdminStatus.APPLIED, deltas);
     }
@@ -1107,20 +1125,22 @@ public class StorageManager {
     }
 
     private void inAdminTransaction(AdminTransaction operation) {
-        try (Connection conn = database.openConnection()) {
-            configureAdminTransaction(conn);
-            conn.setAutoCommit(false);
-            try {
-                operation.write(conn);
-                conn.commit();
-            } catch (SQLException | RuntimeException failure) {
+        try {
+            databaseExecutor.update(conn -> {
+                configureAdminTransaction(conn);
+                conn.setAutoCommit(false);
                 try {
-                    conn.rollback();
-                } catch (SQLException rollback) {
-                    failure.addSuppressed(rollback);
+                    operation.write(conn);
+                    conn.commit();
+                } catch (SQLException | RuntimeException failure) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException rollback) {
+                        failure.addSuppressed(rollback);
+                    }
+                    throw failure;
                 }
-                throw failure;
-            }
+            });
         } catch (SQLException failure) {
             throw new CompletionException(failure);
         }
@@ -1277,10 +1297,11 @@ public class StorageManager {
                        UUID actorUuid, String actorName) {
         long timestamp = System.currentTimeMillis();
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                insertAdminAudit(conn, scope, target, action, material, delta,
-                    new AdminActor(actorUuid, actorName), timestamp);
+            try {
+                databaseExecutor.update(conn -> {
+                    insertAdminAudit(conn, scope, target, action, material, delta,
+                        new AdminActor(actorUuid, actorName), timestamp);
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database admin audit insert failed: " + e.getMessage());
             }
@@ -1306,29 +1327,6 @@ public class StorageManager {
         }
     }
 
-    public void migrateMaterial(String oldMaterial, String newMaterial) {
-        if (oldMaterial == null || newMaterial == null) return;
-        if (oldMaterial.equals(newMaterial)) return;
-
-        enqueueSqlMigrate(oldMaterial, newMaterial);
-
-        for (Map.Entry<String, Integer> entry : new ArrayList<>(cache.entrySet())) {
-            String key = entry.getKey();
-            if (!key.endsWith("|" + oldMaterial)) continue;
-
-            int oldVal = entry.getValue() == null ? 0 : entry.getValue();
-            if (oldVal <= 0) continue;
-
-            String scopedPrefix = key.substring(0, key.length() - ("|" + oldMaterial).length());
-            String newKey = scopedPrefix + "|" + newMaterial;
-            int newVal = cache.getOrDefault(newKey, 0);
-
-            cache.put(newKey, newVal + oldVal);
-            cache.remove(key);
-            stockRevisions.merge(scopedPrefix + "|", 1L, Long::sum);
-        }
-    }
-
     public CompletableFuture<List<Map.Entry<UUID, Long>>> getTopTotals(int limit) {
         return getTopTotals(resolveConfiguredStorageMode(), limit);
     }
@@ -1345,24 +1343,27 @@ public class StorageManager {
     private List<Map.Entry<UUID, Long>> readTopTotals(TrackingMode mode, int limit) {
         // Sum signed shares across all world groups before deciding who has a balance to rank.
         List<Map.Entry<UUID, Long>> totals = new ArrayList<>();
-        try (var connection = database.openConnection();
-             var query = connection.prepareStatement("""
-                 SELECT uuid, SUM(amount) AS total
-                 FROM nexus_storage
-                 WHERE CASE WHEN LOWER(mode) = 'player' THEN 'player' ELSE 'server' END = ?
-                 GROUP BY uuid
-                 HAVING SUM(amount) > 0
-                 """)) {
-            query.setString(1, storageModeKey(mode));
-            try (var rows = query.executeQuery()) {
-                while (rows.next()) {
-                    try {
-                        totals.add(Map.entry(UUID.fromString(rows.getString(1)), rows.getLong(2)));
-                    } catch (IllegalArgumentException ignored) {
-                        // Ignore invalid player UUIDs as in the balance cache.
+        try {
+            databaseExecutor.update(connection -> {
+                try (var query = connection.prepareStatement("""
+                     SELECT uuid, SUM(amount) AS total
+                     FROM nexus_storage
+                     WHERE CASE WHEN LOWER(mode) = 'player' THEN 'player' ELSE 'server' END = ?
+                     GROUP BY uuid
+                     HAVING SUM(amount) > 0
+                      """)) {
+                    query.setString(1, storageModeKey(mode));
+                    try (var rows = query.executeQuery()) {
+                        while (rows.next()) {
+                            try {
+                                totals.add(Map.entry(UUID.fromString(rows.getString(1)), rows.getLong(2)));
+                            } catch (IllegalArgumentException ignored) {
+                                // Ignore invalid player UUIDs as in the balance cache.
+                            }
+                        }
                     }
                 }
-            }
+            });
         } catch (SQLException e) {
             throw new CompletionException(e);
         }
@@ -1387,27 +1388,28 @@ public class StorageManager {
         String worldGroupKey = sanitizeWorldGroupName(worldGroup);
 
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                if (deposited > 0) conn.setAutoCommit(false);
-                try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO nexus_storage(uuid, mode, world_group, material, amount) VALUES(?,?,?,?,?) " +
-                        database.upsert("uuid, mode, world_group, material", "amount")
-                )) {
-                    ps.setString(1, uuidStr);
-                    ps.setString(2, modeKey);
-                    ps.setString(3, worldGroupKey);
-                    ps.setString(4, material);
-                    ps.setInt(5, amount);
-                    ps.executeUpdate();
-                    if (deposited > 0) {
-                        writeLifetimeDeposit(conn, uuidStr, deposited);
-                        conn.commit();
+            try {
+                databaseExecutor.update(conn -> {
+                    if (deposited > 0) conn.setAutoCommit(false);
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO nexus_storage(uuid, mode, world_group, material, amount) VALUES(?,?,?,?,?) " +
+                            database.upsert("uuid, mode, world_group, material", "amount")
+                    )) {
+                        ps.setString(1, uuidStr);
+                        ps.setString(2, modeKey);
+                        ps.setString(3, worldGroupKey);
+                        ps.setString(4, material);
+                        ps.setInt(5, amount);
+                        ps.executeUpdate();
+                        if (deposited > 0) {
+                            writeLifetimeDeposit(conn, uuidStr, deposited);
+                            conn.commit();
+                        }
+                    } catch (SQLException e) {
+                        if (deposited > 0) conn.rollback();
+                        throw e;
                     }
-                } catch (SQLException e) {
-                    if (deposited > 0) conn.rollback();
-                    throw e;
-                }
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database upsert failed: " + e.getMessage());
             }
@@ -1446,7 +1448,7 @@ public class StorageManager {
                         }
                         publishNetworkChange(change, actor, binding);
                         completion.complete(publish.get());
-                        networkMembershipChanged(change.affected());
+                        networkMembershipChanged(change.affected(), change.bin());
                     });
                 } catch (RuntimeException schedulerStopped) {
                     // A committed change will be loaded from SQL on the next enable.
@@ -1461,51 +1463,50 @@ public class StorageManager {
         return completion;
     }
 
+    private static final class NetworkAttempt {
+        private boolean claimed;
+        private boolean committing;
+    }
+
     private Status persistNetworkChange(NetworkedBins.Change change, TransferOutbox.Entry token,
                                         NexusTrackingManager.NetworkBinding binding, Executor main, Supplier<Status> validate) {
         boolean uncertain = false;
         while (!Thread.currentThread().isInterrupted()) {
-            boolean committing = false;
-            try (Connection conn = database.openConnection()) {
-                configureNetworkTransaction(conn);
-                conn.setAutoCommit(false);
-                try {
+            var attempt = new NetworkAttempt();
+            try {
+                return databaseExecutor.query(conn -> {
+                    configureNetworkTransaction(conn);
+                    conn.setAutoCommit(false);
                     if (!TransferPersistence.claim(conn, database.type(), token)) {
-                        // A previous commit succeeded. Its membership, activity, binding and settlement are all durable.
+                        // The previous commit succeeded and the entire membership change is durable.
                         conn.rollback();
                         return Status.COMMITTED;
                     }
-                    uncertain = false;
+                    attempt.claimed = true;
                     if (!networkMembershipsMatch(conn, change)
                         || (binding != null && !binding.save(conn, database, change.bin(), token.player()))) {
                         conn.rollback();
                         return Status.CHANGED;
                     }
                     writeNetworkChange(conn, change);
-                    Status authorized = CompletableFuture.supplyAsync(validate, main).get();
+                    Status authorized = verifyNetworkChange(main, validate);
                     if (authorized != Status.COMMITTED) {
                         conn.rollback();
                         return authorized;
                     }
-                    committing = true;
+                    attempt.committing = true;
                     conn.commit();
                     return Status.COMMITTED;
-                } catch (SQLException | InterruptedException | ExecutionException | RuntimeException failure) {
-                    try {
-                        conn.rollback();
-                    } catch (SQLException rollback) {
-                        failure.addSuppressed(rollback);
-                    }
-                    throw failure;
-                }
+                });
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 return Status.UNAVAILABLE;
-            } catch (SQLException | ExecutionException | RuntimeException failure) {
+            } catch (SQLException | RuntimeException failure) {
+                if (attempt.claimed) uncertain = false;
                 if (!uncertain) {
                     plugin.getLogger().warning("Could not confirm Nexus Node Network membership: " + failure.getMessage());
                 }
-                uncertain |= committing;
+                uncertain |= attempt.committing;
                 if (!uncertain) return Status.UNAVAILABLE;
                 try {
                     Thread.sleep(1_000);
@@ -1516,6 +1517,15 @@ public class StorageManager {
             }
         }
         return Status.UNAVAILABLE;
+    }
+
+    private static Status verifyNetworkChange(Executor main, Supplier<Status> validate)
+        throws InterruptedException, SQLException {
+        try {
+            return CompletableFuture.supplyAsync(validate, main).get();
+        } catch (ExecutionException failure) {
+            throw new SQLException("Nexus Node Network validation failed", failure);
+        }
     }
 
     private void configureNetworkTransaction(Connection conn) throws SQLException {
@@ -1650,7 +1660,7 @@ public class StorageManager {
         var bin = change.bin();
         change.affected().forEach(player -> markStockChanged(bin.mode(), bin.worldGroup(), player));
         change.balances().forEach((player, balance) ->
-            cache.put(cacheKey(bin.mode(), bin.worldGroup(), player.toString(), bin.material()), balance));
+            putBalance(ledgerKey(bin.mode(), bin.worldGroup(), player), bin.material(), balance));
         if (binding != null && binding.slot() >= 0 && plugin instanceof NexusPlugin nexus) {
             nexus.getNexusTrackingManager().publishTransferBinding(bin.worldGroup(), actor, binding.slot(), bin.material());
         }
@@ -1687,13 +1697,16 @@ public class StorageManager {
     void acknowledgeOverdraftNotices(List<OverdraftNotice> notices) {
         if (notices.isEmpty()) return;
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection();
-                 var statement = conn.prepareStatement("DELETE FROM " + OVERDRAFT_NOTICE_TABLE + " WHERE id=?")) {
-                for (var notice : notices) {
-                    statement.setString(1, notice.id().toString());
-                    statement.addBatch();
-                }
-                statement.executeBatch();
+            try {
+                databaseExecutor.update(conn -> {
+                    try (var statement = conn.prepareStatement("DELETE FROM " + OVERDRAFT_NOTICE_TABLE + " WHERE id=?")) {
+                        for (var notice : notices) {
+                            statement.setString(1, notice.id().toString());
+                            statement.addBatch();
+                        }
+                        statement.executeBatch();
+                    }
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Could not acknowledge node overdraft notices: " + e.getMessage());
             }
@@ -1730,33 +1743,28 @@ public class StorageManager {
         return resolveConfiguredStorageMode() == (mode == null ? NexusTrackingManager.TrackingMode.SERVER : mode);
     }
 
-    private String cacheKey(NexusTrackingManager.TrackingMode mode, String worldGroup, String uuidStr, String material) {
-        return storageModeKey(mode) + "|" + sanitizeWorldGroupName(worldGroup) + "|" + uuidStr + "|" + material;
+    private LedgerKey ledgerKey(TrackingMode mode, String worldGroup, UUID player) {
+        return new LedgerKey(mode == TrackingMode.PLAYER ? TrackingMode.PLAYER : TrackingMode.SERVER,
+            sanitizeWorldGroupName(worldGroup), player);
     }
 
-    private String cachePrefix(NexusTrackingManager.TrackingMode mode, String worldGroup, String uuidStr) {
-        return storageModeKey(mode) + "|" + sanitizeWorldGroupName(worldGroup) + "|" + uuidStr + "|";
+    private NodeLayout upgradeCacheKey(String worldGroup, UUID player) {
+        return new NodeLayout(sanitizeWorldGroupName(worldGroup), player);
     }
 
-    private String upgradeCacheKey(String worldGroup, String uuidStr) {
-        return sanitizeWorldGroupName(worldGroup) + "|" + uuidStr;
-    }
-
-    private static String storageModeKey(NexusTrackingManager.TrackingMode mode) {
-        return mode == NexusTrackingManager.TrackingMode.PLAYER ? STORAGE_MODE_PLAYER : STORAGE_MODE_SERVER;
-    }
-
-    private int nthIndexOf(String value, char ch, int occurrence) {
-        if (value == null || occurrence <= 0) return -1;
-        int found = 0;
-        for (int index = 0; index < value.length(); index++) {
-            if (value.charAt(index) != ch) continue;
-            found++;
-            if (found == occurrence) {
-                return index;
-            }
+    static UUID storedPlayerId(String value) {
+        if (value == null) return null;
+        try {
+            UUID player = UUID.fromString(value);
+            // A ledger lookup and all SQL writers use the canonical text key.
+            return player.toString().equals(value) ? player : null;
+        } catch (IllegalArgumentException invalid) {
+            return null;
         }
-        return -1;
+    }
+
+    private static String storageModeKey(TrackingMode mode) {
+        return mode == TrackingMode.PLAYER ? STORAGE_MODE_PLAYER : STORAGE_MODE_SERVER;
     }
 
     private NexusTrackingManager.TrackingMode parseStorageMode(String value) {
@@ -1791,9 +1799,10 @@ public class StorageManager {
         int clamped = Math.max(0, slots);
 
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                writeUpgrade(conn, worldGroupKey, uuidStr, clamped, true);
+            try {
+                databaseExecutor.update(conn -> {
+                    writeUpgrade(conn, worldGroupKey, uuidStr, clamped, true);
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database upgrades upsert failed: " + e.getMessage());
             }
@@ -1825,16 +1834,17 @@ public class StorageManager {
         int value = enabled ? 1 : 0;
 
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO nexus_player_settings(uuid, cull_overflow) VALUES(?,?) " +
-                        database.upsert("uuid", "cull_overflow")
-                )) {
-                    ps.setString(1, uuidStr);
-                    ps.setInt(2, value);
-                    ps.executeUpdate();
-                }
+            try {
+                databaseExecutor.update(conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO nexus_player_settings(uuid, cull_overflow) VALUES(?,?) " +
+                            database.upsert("uuid", "cull_overflow")
+                    )) {
+                        ps.setString(1, uuidStr);
+                        ps.setInt(2, value);
+                        ps.executeUpdate();
+                    }
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database player settings upsert failed: " + e.getMessage());
             }
@@ -1846,77 +1856,19 @@ public class StorageManager {
         int value = enabled ? 1 : 0;
 
         databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-                try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO nexus_player_settings(uuid, sound_enabled) VALUES(?,?) " +
-                        database.upsert("uuid", "sound_enabled")
-                )) {
-                    ps.setString(1, uuidStr);
-                    ps.setInt(2, value);
-                    ps.executeUpdate();
-                }
+            try {
+                databaseExecutor.update(conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO nexus_player_settings(uuid, sound_enabled) VALUES(?,?) " +
+                            database.upsert("uuid", "sound_enabled")
+                    )) {
+                        ps.setString(1, uuidStr);
+                        ps.setInt(2, value);
+                        ps.executeUpdate();
+                    }
+                });
             } catch (SQLException e) {
                 plugin.getLogger().warning("Database sound settings upsert failed: " + e.getMessage());
-            }
-        });
-    }
-
-    private void enqueueSqlMigrate(String oldMaterial, String newMaterial) {
-
-        databaseExecutor.execute(() -> {
-            try (Connection conn = database.openConnection()) {
-                database.configureSqliteConnection(conn);
-
-                conn.setAutoCommit(false);
-                try (PreparedStatement select = conn.prepareStatement(
-                    "SELECT uuid, mode, world_group, amount FROM nexus_storage WHERE material=?"
-                );
-                     PreparedStatement upsert = conn.prepareStatement(
-                         "INSERT INTO nexus_storage(uuid, mode, world_group, material, amount) VALUES(?,?,?,?,?) " +
-                             database.incrementOnConflict("nexus_storage", "uuid, mode, world_group, material")
-                     );
-                     PreparedStatement delete = conn.prepareStatement(
-                         "DELETE FROM nexus_storage WHERE uuid=? AND mode=? AND world_group=? AND material=?"
-                     )) {
-                    select.setString(1, oldMaterial);
-                    try (ResultSet rs = select.executeQuery()) {
-                        while (rs.next()) {
-                            String uuid = rs.getString(1);
-                            String mode = rs.getString(2);
-                            String worldGroup = rs.getString(3);
-                            int amt = rs.getInt(4);
-                            if (uuid == null || amt <= 0) continue;
-
-                            upsert.setString(1, uuid);
-                            upsert.setString(2, mode);
-                            upsert.setString(3, sanitizeWorldGroupName(worldGroup));
-                            upsert.setString(4, newMaterial);
-                            upsert.setInt(5, amt);
-                            upsert.executeUpdate();
-
-                            delete.setString(1, uuid);
-                            delete.setString(2, mode);
-                            delete.setString(3, sanitizeWorldGroupName(worldGroup));
-                            delete.setString(4, oldMaterial);
-                            delete.executeUpdate();
-                        }
-                    }
-                    conn.commit();
-                } catch (SQLException e) {
-                    try {
-                        conn.rollback();
-                    } catch (SQLException ignored) {
-                    }
-                    throw e;
-                } finally {
-                    try {
-                        conn.setAutoCommit(true);
-                    } catch (SQLException ignored) {
-                    }
-                }
-            } catch (SQLException e) {
-                plugin.getLogger().warning("Database migrate failed: " + e.getMessage());
             }
         });
     }

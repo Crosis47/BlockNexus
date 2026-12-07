@@ -28,21 +28,25 @@ import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.PlayerInventory;
 
 import java.util.*;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntUnaryOperator;
+
+import static com.example.blocknexus.NexusMenuOperations.getInventoryCapacity;
+import static com.example.blocknexus.NexusMenuOperations.remainder;
 
 public class NexusGUI implements Listener {
     private static final String GUI_TITLE = "Block Nexus";
     private static final String TRASH_FILTER_GUI_TITLE = "Block Nexus: Void Filter";
     private static final String PICKUP_FILTER_GUI_TITLE = "Void Filter";
     private static final NamespacedKey BACK_ARROW_MODEL = NexusPlugin.nexusKey("back_arrow");
-    private static final int BOTTOM_ROW_SIZE = 9;
+    private static final int BOTTOM_ROW_SIZE = NexusNodeLayout.ROW_SIZE;
     private static final int BOTTOM_ROW_TRASH_FILTER_SLOT = 1;
     private static final int BOTTOM_ROW_UNBIND_SLOT = 2;
-    private static final int BOTTOM_ROW_RECOVERY_SLOT = 3;
     private static final int BOTTOM_ROW_ENDER_CHEST_SLOT = 7;
     private static final int BOTTOM_ROW_NETWORK_SLOT = 8;
     private static final int BOTTOM_ROW_BOOK_SLOT = 4;
+    private static final int BOTTOM_ROW_PREVIOUS_PAGE_SLOT = 5;
+    private static final int BOTTOM_ROW_NEXT_PAGE_SLOT = 6;
     private static final int TRASH_FILTER_SIZE = 54;
     private static final int TRASH_FILTER_BACK_SLOT = TRASH_FILTER_SIZE - 1;
     private static final String VOID_FILTER_SCOPE = "Applies in all world groups that allow the Void Filter.";
@@ -64,26 +68,17 @@ public class NexusGUI implements Listener {
 
     private final NexusPlugin plugin;
     private final NexusModeManager modeManager;
-    private final Map<Integer, Material> slotMaterialMap;
+    private final NexusMenuOperations operations;
     private final Set<UUID> suppressNextCloseSound;
     private final Set<UUID> recentPlacementExits = new HashSet<>();
     private final Set<UUID> pendingInteractionOpens = new HashSet<>();
-    private List<Material> trackedMaterials;
 
     public NexusGUI(NexusPlugin plugin) {
         this.plugin = plugin;
         this.modeManager = plugin.getNexusModeManager();
-        this.slotMaterialMap = new HashMap<>();
+        this.operations = new NexusMenuOperations(plugin);
         this.suppressNextCloseSound = Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
-        this.trackedMaterials = new ArrayList<>();
         this.instructionsGUI = new NexusInstructionsGUI(plugin);
-
-        try {
-            slotMaterialMap.putAll(plugin.getPersonalServerBinMaterialMap());
-            trackedMaterials.addAll(slotMaterialMap.values());
-        } catch (Exception e) {
-            plugin.getLogger().severe("Failed to load server Node materials: " + e.getMessage());
-        }
     }
 
     boolean hasNormalNexus(Player player) {
@@ -96,18 +91,6 @@ public class NexusGUI implements Listener {
         }
 
         return false;
-    }
-
-    private List<ItemStack> getCapacityScanContents(Player player) {
-        List<ItemStack> contents = new ArrayList<>(Arrays.asList(player.getInventory().getContents()));
-        try {
-            ItemStack snapshot = plugin.getPlacementNexusSnapshot(player.getUniqueId());
-            if (snapshot != null && snapshot.getType() != Material.AIR) {
-                contents.add(snapshot);
-            }
-        } catch (Throwable ignored) {
-        }
-        return contents;
     }
 
     @EventHandler(ignoreCancelled = true)
@@ -268,15 +251,19 @@ public class NexusGUI implements Listener {
     }
 
     static void closeAfterPlacementSelection(NexusPlugin plugin, Player player, InventoryView view) {
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (player.getOpenInventory() == view) player.closeInventory();
-        });
+        plugin.getBedrockMenuTransitions().updateNextTick(player, view, () -> true, player::closeInventory);
     }
 
-    private void openBedrockInstructions(Player player, boolean withdrawing) {
-        InventoryView view = player.getOpenInventory();
-        Runnable open = () -> instructionsGUI.openBedrock(player, () -> openPersonalNexus(player, withdrawing));
-        transitionNexusPanel(player, view, open);
+    private Runnable personalMenuReturn(Player player, InventoryView view) {
+        InventoryHolder holder = view.getTopInventory().getHolder();
+        NexusNodeLayout.Page page = personalLayout(holder);
+        boolean withdrawing = holder instanceof BedrockNexusView bedrock && bedrock.isWithdrawing();
+        BooleanSupplier allowed = accessForCurrentGroup(player);
+        return () -> {
+            if (player.isOnline() && allowed.getAsBoolean()) {
+                player.openInventory(buildPersonalInventory(player, withdrawing, page.index(), page.bedrock()));
+            }
+        };
     }
 
     public void openTrashFilterPanel(Player player) {
@@ -285,15 +272,12 @@ public class NexusGUI implements Listener {
         if (!plugin.canUseVoidFilter(player)) return;
         InventoryView source = player.getOpenInventory();
         boolean withdrawing = source.getTopInventory().getHolder() instanceof BedrockNexusView nexus && nexus.isWithdrawing();
-        transitionNexusPanel(player, source, () -> openTrashFilter(player, withdrawing));
+        int page = isPersonalNexus(source) ? personalLayout(source.getTopInventory().getHolder()).index() : 0;
+        transitionNexusPanel(player, source, () -> openTrashFilter(player, withdrawing, page));
     }
 
     private void transitionNexusPanel(Player player, InventoryView source, Runnable open) {
-        BooleanSupplier allowed = accessForCurrentGroup(player);
-        if (plugin.getBedrockMenuTransitions().schedule(player, source, allowed, open)) return;
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (player.isOnline() && player.getOpenInventory() == source && allowed.getAsBoolean()) open.run();
-        });
+        plugin.getBedrockMenuTransitions().navigate(player, source, accessForCurrentGroup(player), open);
     }
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
@@ -325,11 +309,7 @@ public class NexusGUI implements Listener {
             openNexus(player);
             NexusSounds.playNexusOpen(player);
         };
-        if (!plugin.getBedrockMenuTransitions().schedule(player, view, allowed, open)) {
-            Bukkit.getScheduler().runTask(plugin, () -> {
-                if (player.getOpenInventory() == view && allowed.getAsBoolean()) open.run();
-            });
-        }
+        plugin.getBedrockMenuTransitions().navigate(player, view, allowed, open);
     }
 
     private void openNexus(Player player) {
@@ -337,7 +317,7 @@ public class NexusGUI implements Listener {
     }
 
     public void openPersonalNexus(Player player) {
-        openPersonalNexus(player, false);
+        openPersonalNexus(player, false, 0);
     }
 
     private int unlockedNetworkSlots(Player player) {
@@ -349,8 +329,8 @@ public class NexusGUI implements Listener {
             plugin.getNexusTrackingManager().getTrackingMode());
     }
 
-    private int serverDisplaySlots() {
-        return slotMaterialMap.keySet().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
+    private Map<Integer, Material> fixedNodeMaterials(boolean playerSelect) {
+        return playerSelect ? plugin.getPlayerFallbackNodeMaterials() : plugin.getPersonalServerBinMaterialMap();
     }
 
     List<Material> networkBinMaterials(Player player) {
@@ -362,7 +342,7 @@ public class NexusGUI implements Listener {
                 if (NexusPlacementListener.isPlacementMaterial(material)) materials.add(material);
             }
         } else {
-            slotMaterialMap.entrySet().stream().sorted(Map.Entry.comparingByKey()).map(Map.Entry::getValue)
+            plugin.getPersonalServerBinMaterialMap().entrySet().stream().sorted(Map.Entry.comparingByKey()).map(Map.Entry::getValue)
                 .filter(NexusPlacementListener::isPlacementMaterial).forEach(materials::add);
         }
         NetworkedBins bins = plugin.getStorageManager().networkedBins();
@@ -374,7 +354,7 @@ public class NexusGUI implements Listener {
 
     boolean hasNetworkBin(Player player, Material material) {
         if (!hasNormalNexus(player)) return false;
-        if (!plugin.getNexusTrackingManager().isPlayerSelectableTrackingEnabled()) return slotMaterialMap.containsValue(material);
+        if (!plugin.getNexusTrackingManager().isPlayerSelectableTrackingEnabled()) return hasServerNode(material);
         var scope = bindingScope(player);
         return plugin.getNexusTrackingManager().hasVisibleBinding(scope, player.getUniqueId(),
             plugin.getStorageManager(), material);
@@ -389,34 +369,32 @@ public class NexusGUI implements Listener {
 
     boolean hasBoundNetworkNode(UUID player, NetworkedBins.Bin bin, Material material) {
         if (bin.mode() != plugin.getNexusTrackingManager().getTrackingMode()) return false;
-        if (bin.mode() == NexusTrackingManager.TrackingMode.SERVER) return slotMaterialMap.containsValue(material);
+        if (bin.mode() == NexusTrackingManager.TrackingMode.SERVER) return hasServerNode(material);
         return plugin.getNexusTrackingManager().hasVisibleBinding(new NexusPlugin.AdminScope(bin.worldGroup(), bin.mode()),
             player, plugin.getStorageManager(), material);
     }
 
-    private boolean isNetworked(UUID player, Material material) {
-        NetworkedBins bins = plugin.getStorageManager().networkedBins();
-        return bins.linked(player, bins.bin(player, material));
-    }
-
     boolean hasServerNode(Material material) {
-        return slotMaterialMap.containsValue(material);
+        return plugin.isPersonalServerBinMaterial(material);
     }
 
-    void updateOpenNetworkedBin(Player player) {
+    void updateOpenNetworkedBin(Player player, Set<String> materials) {
         InventoryView view = player.getOpenInventory();
-        if (!isPersonalNexus(view) || !canDispatchPersonal(player, view)) return;
-        boolean withdrawing = view.getTopInventory().getHolder() instanceof BedrockNexusView bedrock && bedrock.isWithdrawing();
-        Inventory updated = buildPersonalInventory(player, withdrawing);
-        Inventory current = view.getTopInventory();
-        if (current.getSize() != updated.getSize()) return;
-        for (int slot = 0; slot < current.getSize() - BOTTOM_ROW_SIZE; slot++) {
-            ItemStack item = updated.getItem(slot);
-            if (!Objects.equals(current.getItem(slot), item)) current.setItem(slot, item);
-        }
+        if (materials.isEmpty() || !isPersonalNexus(view) || !canDispatchPersonal(player, view)) return;
+        InventoryHolder holder = view.getTopInventory().getHolder();
+        NexusNodeLayout.Page layout = personalLayout(holder);
+        var page = personalPage(player, layout.index(), layout.bedrock());
+        if (!page.layout().equals(layout) || page.dynamic() != isDynamicLayout(holder)) return;
+        boolean withdrawing = holder instanceof BedrockNexusView bedrock && bedrock.isWithdrawing();
+        renderPersonalNodes(player, personalCells(holder), page, withdrawing, materials);
     }
 
-    private void openPersonalNexus(Player player, boolean withdrawing) {
+    void refreshOpenPersonalMenu(Player player, InventoryView source) {
+        if (!isPersonalNexus(source) || !canDispatchPersonal(player, source)) return;
+        showPersonalPageNow(player, source, personalLayout(source.getTopInventory().getHolder()).index(), null);
+    }
+
+    private void openPersonalNexus(Player player, boolean withdrawing, int page) {
         try {
             if (!player.hasPermission("blocknexus.use")) {
                 player.sendMessage("\u00A75You cannot open the Nexus.");
@@ -430,7 +408,7 @@ public class NexusGUI implements Listener {
             return;
         }
 
-        Inventory inventory = buildPersonalInventory(player, withdrawing);
+        Inventory inventory = buildPersonalInventory(player, withdrawing, page, BedrockPlayerDetector.isBedrockPlayer(player));
         player.openInventory(inventory);
     }
 
@@ -438,126 +416,177 @@ public class NexusGUI implements Listener {
         return plugin.getNexusTrackingManager().isPlayerSelectableTrackingEnabled() && hasNormalNexus(player);
     }
 
-    private Inventory buildPersonalInventory(Player player, boolean withdrawing) {
-        UUID uuid = player.getUniqueId();
-        Material selected = modeManager.getPlacementMaterial(uuid);
-        boolean playerSelect = plugin.getNexusTrackingManager() != null
-            && plugin.getNexusTrackingManager().isPlayerSelectableTrackingEnabled();
+    private record PersonalPage(NexusNodeLayout.Page layout, boolean playerSelect, boolean dynamic,
+                                Map<Integer, Material> fixedNodes) {}
 
-        boolean hasNormalNexus = hasNormalNexus(player);
+    private record NodeDisplay(Material material, long count, boolean networked, int own, int overfullLimit,
+                               boolean selected) {}
 
-        boolean useDynamicSlots = playerSelect && hasNormalNexus;
-        int slotCount = useDynamicSlots ? unlockedNetworkSlots(player) : serverDisplaySlots();
+    private record LockedNode(boolean upgradeable, boolean recipeAvailable) {}
 
-        int itemCount = Math.max(1, slotCount);
-        int rows = Math.max(1, (itemCount + 8) / 9);
-        int binSlots = rows * 9;
+    private enum PersonalIcon { UNBOUND, PREVIOUS, NEXT, FILTER, UNBIND, PLACEMENT, WITHDRAWAL, NETWORK, INSTRUCTIONS }
 
+    private PersonalPage personalPage(Player player, int requestedPage, boolean bedrock) {
+        boolean playerSelect = plugin.getNexusTrackingManager().isPlayerSelectableTrackingEnabled();
+        boolean dynamic = playerSelect && hasNormalNexus(player);
+        Map<Integer, Material> fixed = fixedNodeMaterials(playerSelect);
+        var slots = dynamic ? NexusNodeLayout.unlockedSlots(unlockedNetworkSlots(player)) : fixed.keySet();
+        return new PersonalPage(NexusNodeLayout.page(slots, requestedPage, bedrock), playerSelect, dynamic, fixed);
+    }
+
+    private Inventory buildPersonalInventory(Player player, boolean withdrawing, int requestedPage, boolean bedrock) {
+        return openablePersonalInventory(player, withdrawing, personalPage(player, requestedPage, bedrock));
+    }
+
+    private Inventory openablePersonalInventory(Player player, boolean withdrawing, PersonalPage page) {
         NexusMenuSession session = NexusMenuSession.open(plugin, player);
-        boolean bedrock = BedrockPlayerDetector.isBedrockPlayer(player);
-        BedrockNexusView bedrockView = bedrock
-            ? new BedrockNexusView(GUI_TITLE, session, binSlots, withdrawing) : null;
-        Inventory inv = bedrock
-            ? bedrockView.getInventory() : new JavaNexusView(session, binSlots + BOTTOM_ROW_SIZE).getInventory();
+        var layout = page.layout();
+        InventoryHolder holder = layout.bedrock()
+            ? new BedrockNexusView(GUI_TITLE, session, layout, page.dynamic(), withdrawing)
+            : new JavaNexusView(session, layout, page.dynamic());
+        renderPersonalPage(player, personalCells(holder), page, withdrawing);
+        return holder.getInventory();
+    }
 
-        for (int i = 0; i < binSlots; i++) {
-            if (useDynamicSlots) {
-                if (i >= slotCount) {
-                    if (!withdrawing) inv.setItem(i, sealedSlotItem(true, bedrock));
-                    continue;
-                }
-            } else {
-                if (!slotMaterialMap.containsKey(i)) {
-                    if (playerSelect && !withdrawing) inv.setItem(i, sealedSlotItem(false, bedrock));
-                    continue;
-                }
-            }
+    private static MenuCells personalCells(InventoryHolder holder) {
+        return holder instanceof BedrockNexusView bedrock ? bedrock.cells() : ((JavaNexusView) holder).cells;
+    }
 
-            Material defaultMat = useDynamicSlots ? Material.AIR : slotMaterialMap.get(i);
-            Material mat = playerSelect
-                ? plugin.getNexusTrackingManager().getSlotMaterial(uuid, i, defaultMat)
-                : defaultMat;
+    private void renderPersonalPage(Player player, MenuCells cells, PersonalPage page, boolean withdrawing) {
+        renderPersonalNodes(player, cells, page, withdrawing, null);
+        renderPersonalFooter(player, cells, page, withdrawing);
+    }
 
-            if (mat == null || mat == Material.AIR) {
-                if (withdrawing) continue;
-                ItemStack icon = new ItemStack(Material.LIGHT_GRAY_STAINED_GLASS_PANE, 1);
-                ItemMeta meta = icon.getItemMeta();
-                if (meta != null) {
-                    meta.setDisplayName(bedrock ? "\u00A7r\u00A77Unbound Node" : "Unbound Node");
-                    meta.setLore(List.of("Offer a block here to bind this node."));
-                    meta.setEnchantmentGlintOverride(true);
-                    if (bedrock) BedrockNexusAppearance.MenuPane.UNBOUND.apply(meta);
-                    icon.setItemMeta(meta);
-                }
-                inv.setItem(i, icon);
+    private void renderPersonalNodes(Player player, MenuCells cells, PersonalPage page, boolean withdrawing,
+                                     Set<String> dirty) {
+        var layout = page.layout();
+        var scope = bindingScope(player);
+        var tracking = plugin.getNexusTrackingManager();
+        StorageManager storage = plugin.getStorageManager();
+        NetworkedBins bins = storage.networkedBins();
+        UUID viewer = player.getUniqueId();
+        Material selected = modeManager.getPlacementMaterial(viewer);
+        int limit = plugin.getNexusItemMax();
+        boolean bedrock = layout.bedrock();
+        for (int cell = 0; cell < layout.slots().size(); cell++) {
+            int slot = layout.slotAt(cell);
+            Material fallback = page.dynamic() ? Material.AIR : page.fixedNodes().get(slot);
+            Material material = page.playerSelect() ? tracking.getSlotMaterial(viewer, slot, fallback) : fallback;
+            if (dirty != null && (material == null || !dirty.contains(material.name()))
+                && (!(cells.model(cell) instanceof NodeDisplay previous) || !dirty.contains(previous.material().name()))) {
                 continue;
             }
-
-            if (!mat.isItem()) continue;
-            StorageManager storage = plugin.getStorageManager();
-            NetworkedBins bins = storage.networkedBins();
-            boolean networked = bins.linked(uuid, bins.bin(uuid, mat));
-            long count = storage.getBinTotal(uuid, mat.name());
-            if (withdrawing && count <= 0) continue;
-
-            ItemStack icon = new ItemStack(mat, 1);
-            ItemMeta meta = icon.getItemMeta();
-            if (meta != null) {
-                meta.setDisplayName((bedrock ? "\u00A7r\u00A7d" : "") + prettyName(mat));
-                List<String> lore = new ArrayList<>();
-                lore.add(networked ? "Network balance: " + count : (bedrock ? "\u00A77Stored: \u00A7b" : "Stored: ") + count);
-                int own = storage.getAmount(uuid, mat.name());
-                if (networked) {
-                    lore.add("Networked Node");
-                    lore.add("Your node balance: " + own);
-                }
-                int maxPerBin = plugin.getNexusItemMax();
-                if (maxPerBin > 0 && own > maxPerBin) {
-                    lore.add(bedrock ? "\u00A75\u00A7oThis Node is overfull." : "This node is over capacity.");
-                    lore.add((bedrock ? "\u00A78Limit: " : "Limit: ") + maxPerBin + " blocks");
-                }
-                if (playerSelect && !networked) {
-                    lore.add(bedrock ? "\u00A78Use Unbind Node for empty nodes." : "Right-click an empty node to unbind it.");
-                }
-                if (selected != null && selected == mat) {
-                    lore.add(bedrock ? "\u00A7a\u00A7lAttuned" : "Selected for placement");
-                }
-                meta.setLore(lore);
-                icon.setItemMeta(meta);
+            if (material == null || material.isAir()) {
+                if (withdrawing) cells.clear(cell);
+                else cells.render(cell, PersonalIcon.UNBOUND, () -> unboundIcon(bedrock));
+                continue;
             }
-            inv.setItem(i, icon);
+            if (!material.isItem()) {
+                cells.clear(cell);
+                continue;
+            }
+            var bin = new NetworkedBins.Bin(scope.worldGroup(), scope.mode(), material.name());
+            long count = bins.total(viewer, bin);
+            if (withdrawing && count <= 0) {
+                cells.clear(cell);
+                continue;
+            }
+            boolean connected = bins.linked(viewer, bin);
+            int own = connected || limit > 0 ? bins.own(viewer, bin) : 0;
+            int overfullLimit = limit > 0 && own > limit ? limit : 0;
+            var display = new NodeDisplay(material, count, connected, connected ? own : 0, overfullLimit, selected == material);
+            cells.render(cell, display, () -> nodeIcon(display, page.playerSelect(), bedrock));
         }
 
-        int bottomRowStart = inv.getSize() - BOTTOM_ROW_SIZE;
-        for (int i = 0; i < BOTTOM_ROW_SIZE; i++) {
-            if (i == BOTTOM_ROW_TRASH_FILTER_SLOT && plugin.canUseVoidFilter(player)) {
-                inv.setItem(bottomRowStart + i, buildTrashFilterButton(bedrock));
-            } else if (i == BOTTOM_ROW_UNBIND_SLOT && useDynamicSlots) {
-                inv.setItem(bottomRowStart + i, menuItem(Material.SHEARS, "Unbind Node",
-                    "Unbind a block from an empty, private node."));
-            } else if (i == BOTTOM_ROW_RECOVERY_SLOT) {
-                inv.setItem(bottomRowStart + i, recoveryButton(player));
-            } else if (i == BedrockNexusView.MODE_FOOTER_SLOT && bedrockView != null) {
-                inv.setItem(bottomRowStart + i, bedrockView.modeButton());
-            } else if (i == BOTTOM_ROW_ENDER_CHEST_SLOT) {
-                inv.setItem(bottomRowStart + i, plugin.getNexusEnderChest().menuButton(player));
-            } else if (i == BOTTOM_ROW_NETWORK_SLOT) {
-                inv.setItem(bottomRowStart + i, NetworkedBinsGUI.button());
-            } else if (i == BOTTOM_ROW_BOOK_SLOT) {
-                inv.setItem(bottomRowStart + i, instructionsGUI.menuBook(bedrock));
+        if (dirty != null) return;
+        boolean showLocked = page.playerSelect() && !withdrawing;
+        var locked = new LockedNode(page.dynamic(), page.dynamic() && Bukkit.getRecipe(NexusPlugin.UPGRADE_CRAFT_RECIPE_KEY) != null);
+        for (int cell = layout.slots().size(); cell < layout.footerStart(); cell++) {
+            if (showLocked && cell < layout.nodeRowsSize()) {
+                int seed = System.identityHashCode(cells) + cell;
+                cells.render(cell, locked, () -> sealedSlotItem(locked, bedrock, seed));
+            } else {
+                cells.clear(cell);
             }
         }
+    }
 
-        return inv;
+    private void renderPersonalFooter(Player player, MenuCells cells, PersonalPage page, boolean withdrawing) {
+        var layout = page.layout();
+        boolean bedrock = layout.bedrock();
+        int footer = layout.footerStart();
+        cells.render(footer + BOTTOM_ROW_PREVIOUS_PAGE_SLOT,
+            layout.hasPage(layout.index() - 1) ? PersonalIcon.PREVIOUS : null, () -> menuItem(Material.ARROW, "Previous page"));
+        cells.render(footer + BOTTOM_ROW_NEXT_PAGE_SLOT,
+            layout.hasPage(layout.index() + 1) ? PersonalIcon.NEXT : null, () -> menuItem(Material.ARROW, "Next page"));
+        cells.render(footer + BOTTOM_ROW_TRASH_FILTER_SLOT, plugin.canUseVoidFilter(player) ? PersonalIcon.FILTER : null,
+            () -> buildTrashFilterButton(bedrock));
+        cells.render(footer + BOTTOM_ROW_UNBIND_SLOT, page.dynamic() ? PersonalIcon.UNBIND : null,
+            () -> menuItem(Material.SHEARS, "Unbind Node", "Unbind a block from an empty, private node."));
+        if (bedrock) {
+            cells.render(footer + BedrockNexusView.MODE_FOOTER_SLOT, withdrawing ? PersonalIcon.PLACEMENT : PersonalIcon.WITHDRAWAL,
+                () -> BedrockNexusView.modeButton(withdrawing));
+        }
+        ItemStack enderChest = plugin.getNexusEnderChest().menuButton(player);
+        cells.render(footer + BOTTOM_ROW_ENDER_CHEST_SLOT, enderChest, () -> enderChest);
+        cells.render(footer + BOTTOM_ROW_NETWORK_SLOT, PersonalIcon.NETWORK, NetworkedBinsGUI::button);
+        cells.render(footer + BOTTOM_ROW_BOOK_SLOT, PersonalIcon.INSTRUCTIONS, () -> instructionsGUI.menuBook(bedrock));
+    }
+
+    private static ItemStack unboundIcon(boolean bedrock) {
+        ItemStack icon = new ItemStack(Material.LIGHT_GRAY_STAINED_GLASS_PANE, 1);
+        ItemMeta meta = icon.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(bedrock ? "\u00A7r\u00A77Unbound Node" : "Unbound Node");
+            meta.setLore(List.of("Offer a block here to bind this node."));
+            meta.setEnchantmentGlintOverride(true);
+            if (bedrock) BedrockNexusAppearance.MenuPane.UNBOUND.apply(meta);
+            icon.setItemMeta(meta);
+        }
+        return icon;
+    }
+
+    private static ItemStack nodeIcon(NodeDisplay display, boolean playerSelect, boolean bedrock) {
+        Material material = display.material();
+        ItemStack icon = new ItemStack(material, 1);
+        ItemMeta meta = icon.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName((bedrock ? "\u00A7r\u00A7d" : "") + prettyName(material));
+            List<String> lore = new ArrayList<>();
+            lore.add(display.networked() ? "Network balance: " + display.count()
+                : (bedrock ? "\u00A77Stored: \u00A7b" : "Stored: ") + display.count());
+            if (display.networked()) {
+                lore.add("Networked Node");
+                lore.add("Your node balance: " + display.own());
+            }
+            if (display.overfullLimit() > 0) {
+                lore.add(bedrock ? "\u00A75\u00A7oThis Node is overfull." : "This node is over capacity.");
+                lore.add((bedrock ? "\u00A78Limit: " : "Limit: ") + display.overfullLimit() + " blocks");
+            }
+            if (playerSelect && !display.networked()) {
+                lore.add(bedrock ? "\u00A78Use Unbind Node for empty nodes." : "Right-click an empty node to unbind it.");
+            }
+            if (display.selected()) lore.add(bedrock ? "\u00A7a\u00A7lAttuned" : "Selected for placement");
+            meta.setLore(lore);
+            icon.setItemMeta(meta);
+        }
+        return icon;
     }
 
     private static final class JavaNexusView implements InventoryHolder {
         private final NexusMenuSession session;
         private final Inventory inventory;
+        private final MenuCells cells;
 
-        private JavaNexusView(NexusMenuSession session, int size) {
+        private final NexusNodeLayout.Page layout;
+        private final boolean dynamic;
+
+        private JavaNexusView(NexusMenuSession session, NexusNodeLayout.Page layout, boolean dynamic) {
             this.session = session;
-            inventory = Bukkit.createInventory(this, size, GUI_TITLE);
+            this.layout = layout;
+            this.dynamic = dynamic;
+            inventory = Bukkit.createInventory(this, layout.inventorySize(), GUI_TITLE);
+            cells = new MenuCells(inventory);
         }
 
         @Override
@@ -571,10 +600,15 @@ public class NexusGUI implements Listener {
         private final Inventory inventory;
         private final boolean withdrawing;
 
-        private UnbindNodesView(NexusMenuSession session, int size, boolean withdrawing) {
+        private final NexusNodeLayout.Page layout;
+        private final int personalPage;
+
+        private UnbindNodesView(NexusMenuSession session, NexusNodeLayout.Page layout, boolean withdrawing, int personalPage) {
             this.session = session;
+            this.layout = layout;
             this.withdrawing = withdrawing;
-            inventory = Bukkit.createInventory(this, size, "Unbind Node");
+            this.personalPage = personalPage;
+            inventory = Bukkit.createInventory(this, layout.inventorySize(), "Unbind Node");
         }
 
         @Override
@@ -583,23 +617,28 @@ public class NexusGUI implements Listener {
         }
     }
 
-    private void openUnbindNodes(Player player, boolean withdrawing) {
+    private void openUnbindNodes(Player player, boolean withdrawing, NexusNodeLayout.Page sourcePage) {
         if (!canUnbindNodes(player)) return;
         UUID playerId = player.getUniqueId();
-        int slots = unlockedNetworkSlots(player);
-        int binSlots = ((slots + 8) / 9) * 9;
-        int size = BedrockPlayerDetector.isBedrockPlayer(player)
-            ? BedrockNexusView.inventorySize(binSlots) : binSlots + BOTTOM_ROW_SIZE;
-        Inventory inventory = new UnbindNodesView(NexusMenuSession.open(plugin, player), size, withdrawing).getInventory();
-        for (int slot = 0; slot < slots; slot++) {
-            Material material = plugin.getNexusTrackingManager().getSlotMaterial(playerId, slot, null);
-            if (material == null || material.isAir() || !material.isItem()) continue;
-            var check = plugin.getNexusTrackingManager().validateBinding(plugin.getStorageManager(),
-                bindingScope(player), playerId, slot, null, false);
-            String hint = check.allowed() ? "Select to unbind this node." : check.problem();
-            inventory.setItem(slot, menuItem(material, prettyName(material), hint));
+        var tracking = plugin.getNexusTrackingManager();
+        var scope = bindingScope(player);
+        Map<Integer, Material> bindings = new LinkedHashMap<>();
+        int unlocked = unlockedNetworkSlots(player);
+        for (int slot = 0; slot < unlocked; slot++) {
+            Material material = tracking.getSlotMaterial(scope.worldGroup(), playerId, slot, null);
+            if (material != null && !material.isAir() && material.isItem()) bindings.put(slot, material);
         }
-        inventory.setItem(size - 1, backButton("Back to Nexus"));
+        var layout = NexusNodeLayout.page(bindings.keySet(), 0, sourcePage.bedrock());
+        Inventory inventory = new UnbindNodesView(NexusMenuSession.open(plugin, player), layout, withdrawing,
+            sourcePage.index()).getInventory();
+        for (int cell = 0; cell < layout.slots().size(); cell++) {
+            int slot = layout.slotAt(cell);
+            Material material = bindings.get(slot);
+            var check = tracking.validateBinding(plugin.getStorageManager(), scope, playerId, slot, null, false);
+            String hint = check.allowed() ? "Select to unbind this node." : check.problem();
+            inventory.setItem(cell, menuItem(material, prettyName(material), hint));
+        }
+        inventory.setItem(layout.inventorySize() - 1, backButton("Back to Nexus"));
         player.openInventory(inventory);
     }
 
@@ -610,26 +649,6 @@ public class NexusGUI implements Listener {
         meta.setItemModel(BACK_ARROW_MODEL);
         icon.setItemMeta(meta);
         return icon;
-    }
-
-    private ItemStack recoveryButton(Player player) {
-        var storage = plugin.getStorageManager();
-        var tracking = plugin.getNexusTrackingManager();
-        var scope = bindingScope(player);
-        UUID id = player.getUniqueId();
-        var hidden = tracking.protectedMaterials(storage, scope, id).stream()
-            .filter(name -> !tracking.hasVisibleBinding(scope, id, storage, Material.matchMaterial(name)))
-            .toList();
-        if (hidden.isEmpty()) {
-            return menuItem(Material.RECOVERY_COMPASS, "Recover Hidden Stock",
-                "List materials available through /nexus recover.");
-        }
-        List<String> lore = new ArrayList<>();
-        lore.add("Stocked or linked materials outside this layout:");
-        hidden.stream().limit(5).forEach(name -> lore.add("\u00A77" + name));
-        if (hidden.size() > 5) lore.add("\u00A77+" + (hidden.size() - 5) + " more");
-        lore.add("Use /nexus recover for stock or Node Networking for links.");
-        return menuItem(Material.RECOVERY_COMPASS, "Recover Hidden Stock", lore.toArray(String[]::new));
     }
 
     private static ItemStack menuItem(Material material, String name, String... lore) {
@@ -643,19 +662,20 @@ public class NexusGUI implements Listener {
 
     private void handleUnbindNodesClick(InventoryClickEvent event, Player player, UnbindNodesView menu) {
         InventoryView view = event.getView();
-        int slot = event.getRawSlot();
+        int cell = event.getRawSlot();
         if (!BedrockNexusView.hasEmptyCursor(event)) return;
 
-        if (slot == menu.inventory.getSize() - 1) {
-            transitionNexusPanel(player, view, () -> openPersonalNexus(player, menu.withdrawing));
+        if (cell == menu.inventory.getSize() - 1) {
+            transitionNexusPanel(player, view, () -> openPersonalNexus(player, menu.withdrawing, menu.personalPage));
             return;
         }
-        if (!canUnbindNodes(player) || slot >= unlockedNetworkSlots(player)) return;
+        int slot = menu.layout.slotAt(cell);
+        if (!canUnbindNodes(player) || slot < 0 || slot >= unlockedNetworkSlots(player)) return;
         UUID playerId = player.getUniqueId();
         Material material = plugin.getNexusTrackingManager().getSlotMaterial(playerId, slot, null);
         ItemStack icon = event.getCurrentItem();
         if (material == null || icon == null || icon.getType() != material) return;
-        if (unbindNode(player, slot, material)) menu.inventory.clear(slot);
+        if (unbindNode(player, slot, material)) menu.inventory.clear(cell);
     }
 
     private boolean unbindNode(Player player, int slot, Material material) {
@@ -673,8 +693,7 @@ public class NexusGUI implements Listener {
     }
 
     private boolean validateNewBinding(Player player, int slot, Material material) {
-        var check = plugin.getNexusTrackingManager().validateBinding(plugin.getStorageManager(), bindingScope(player),
-            player.getUniqueId(), slot, material, false);
+        var check = operations.checkBinding(bindingScope(player), player.getUniqueId(), slot, material, false);
         return reportBindingProblem(player, check);
     }
 
@@ -686,8 +705,7 @@ public class NexusGUI implements Listener {
 
     private boolean editBinding(Player player, int slot, Material material) {
         if (!validateNewBinding(player, slot, material)) return false;
-        var result = plugin.getStorageManager().recordNodeBinding(bindingScope(player), player.getUniqueId(),
-            slot, material, null);
+        var result = operations.recordBinding(bindingScope(player), player.getUniqueId(), slot, material, null);
         return !showTransferUnavailable(player, result) && result.status() != DurableTransfers.Status.UNCHANGED;
     }
 
@@ -696,9 +714,12 @@ public class NexusGUI implements Listener {
         private final Inventory inventory;
         private final boolean withdrawing;
 
-        private VoidFilterView(NexusMenuSession session, boolean bedrock, boolean withdrawing) {
+        private final int personalPage;
+
+        private VoidFilterView(NexusMenuSession session, boolean bedrock, boolean withdrawing, int personalPage) {
             this.session = session;
             this.withdrawing = withdrawing;
+            this.personalPage = personalPage;
             inventory = Bukkit.createInventory(this, TRASH_FILTER_SIZE, bedrock ? TRASH_FILTER_GUI_TITLE : PICKUP_FILTER_GUI_TITLE);
         }
 
@@ -708,10 +729,10 @@ public class NexusGUI implements Listener {
         }
     }
 
-    private void openTrashFilter(Player player, boolean withdrawing) {
+    private void openTrashFilter(Player player, boolean withdrawing, int page) {
         if (!plugin.canUseVoidFilter(player)) return;
         boolean bedrock = BedrockPlayerDetector.isBedrockPlayer(player);
-        Inventory inv = new VoidFilterView(NexusMenuSession.open(plugin, player), bedrock, withdrawing).getInventory();
+        Inventory inv = new VoidFilterView(NexusMenuSession.open(plugin, player), bedrock, withdrawing, page).getInventory();
         StorageManager storage = plugin.getStorageManager();
         for (int slot = 0; slot < TRASH_FILTER_BACK_SLOT; slot++) {
             var entry = storage.getTrashFilterEntry(player.getUniqueId(), slot);
@@ -729,17 +750,32 @@ public class NexusGUI implements Listener {
     }
 
     private void refreshNexus(Player player, InventoryView view) {
-        BooleanSupplier allowed = () -> canDispatchPersonal(player, view);
-        if (view.getTopInventory().getHolder() instanceof BedrockNexusView) {
-            BedrockNexusView.refresh(plugin, player, view, accessForCurrentGroup(player),
-                withdrawing -> buildPersonalInventory(player, withdrawing));
+        plugin.queuePersonalMenuRefresh(player.getUniqueId(), view);
+    }
+
+    private void showPersonalPage(Player player, InventoryView view, int page, Boolean targetMode) {
+        plugin.getBedrockMenuTransitions().updateNextTick(player, view, () -> canDispatchPersonal(player, view),
+            () -> showPersonalPageNow(player, view, page, targetMode));
+    }
+
+    private void showPersonalPageNow(Player player, InventoryView view, int requestedPage, Boolean targetMode) {
+        Inventory current = view.getTopInventory();
+        InventoryHolder holder = current.getHolder();
+        var bedrock = holder instanceof BedrockNexusView menu ? menu : null;
+        boolean withdrawing = bedrock != null && (targetMode == null ? bedrock.isWithdrawing() : targetMode);
+        var page = personalPage(player, requestedPage, bedrock != null);
+        boolean sameLayout = personalLayout(holder).equals(page.layout());
+        if (isDynamicLayout(holder) == page.dynamic()
+            && (sameLayout || bedrock != null && current.getSize() == page.layout().inventorySize())) {
+            if (bedrock != null) bedrock.show(page.layout(), withdrawing);
+            renderPersonalPage(player, personalCells(holder), page, withdrawing);
             return;
         }
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (!allowed.getAsBoolean()) return;
-            suppressNextCloseSound.add(player.getUniqueId());
-            openPersonalNexus(player);
-        });
+
+        if (bedrock != null && plugin.getBedrockMenuTransitions().schedule(player, view, accessForCurrentGroup(player),
+            () -> player.openInventory(buildPersonalInventory(player, withdrawing, requestedPage, true)))) return;
+        if (bedrock == null) suppressNextCloseSound.add(player.getUniqueId());
+        player.openInventory(openablePersonalInventory(player, withdrawing, page));
     }
 
     private void handleInventoryNexusOffer(InventoryClickEvent event, Player player, ItemStack cursor) {
@@ -754,7 +790,7 @@ public class NexusGUI implements Listener {
         boolean useDynamicSlots = playerSelect && hasNormalNexus;
         boolean bound = useDynamicSlots
             ? plugin.getNexusTrackingManager().hasVisibleBinding(bindingScope(player), uuid, plugin.getStorageManager(), material)
-            : trackedMaterials.contains(material);
+            : fixedNodeMaterials(playerSelect).containsValue(material);
         if (!bound) {
             player.sendMessage("\u00A75No node in the Nexus remembers " + prettyName(material) + ".");
             return;
@@ -775,22 +811,21 @@ public class NexusGUI implements Listener {
             player.sendMessage("\u00A77That node is full.");
         }
 
-        if (isPersonalNexus(event.getView())) refreshNexus(player, event.getView());
     }
 
-    private ItemStack sealedSlotItem(boolean upgradeable, boolean bedrock) {
+    private static ItemStack sealedSlotItem(LockedNode locked, boolean bedrock, int seed) {
         ItemStack icon = new ItemStack(Material.ENDER_PEARL, 1);
         ItemMeta meta = icon.getItemMeta();
         if (meta != null) {
             if (!bedrock) {
                 meta.setDisplayName("Locked Node");
-                meta.setLore(List.of(upgradeable ? "Unlock more nodes to use this slot." : "This slot has no configured node."));
+                meta.setLore(List.of(locked.upgradeable() ? "Unlock more nodes to use this slot." : "This slot has no configured node."));
             } else {
                 meta.setDisplayName("\u00A7r\u00A75Locked Node");
-                List<String> lore = new ArrayList<>();
-                lore.add(randomLockedBinDormantLine());
-                lore.add(buildLockedBinSecondaryHint(upgradeable));
-                meta.setLore(lore);
+                String dormant = LOCKED_BIN_DORMANT_LINES.get(Math.floorMod(seed, LOCKED_BIN_DORMANT_LINES.size()));
+                String hint = locked.recipeAvailable() ? "\u00A77Craft a Nexus upgrade to unlock more nodes."
+                    : LOCKED_BIN_GENERIC_HINT_LINES.get(Math.floorMod(seed, LOCKED_BIN_GENERIC_HINT_LINES.size()));
+                meta.setLore(List.of(dormant, hint));
             }
             icon.setItemMeta(meta);
         }
@@ -798,20 +833,17 @@ public class NexusGUI implements Listener {
         return icon;
     }
 
-    private String randomLockedBinDormantLine() {
-        return LOCKED_BIN_DORMANT_LINES.get(ThreadLocalRandom.current().nextInt(LOCKED_BIN_DORMANT_LINES.size()));
-    }
-
-    private String buildLockedBinSecondaryHint(boolean upgradeable) {
-        if (upgradeable && Bukkit.getRecipe(NexusPlugin.UPGRADE_CRAFT_RECIPE_KEY) != null) {
-            return "\u00A77Craft a Nexus upgrade to unlock more nodes.";
-        }
-        return LOCKED_BIN_GENERIC_HINT_LINES.get(ThreadLocalRandom.current().nextInt(LOCKED_BIN_GENERIC_HINT_LINES.size()));
-    }
-
     private static boolean isPersonalNexus(InventoryView view) {
         InventoryHolder holder = view.getTopInventory().getHolder();
         return holder instanceof JavaNexusView || holder instanceof BedrockNexusView;
+    }
+
+    private static NexusNodeLayout.Page personalLayout(InventoryHolder holder) {
+        return holder instanceof BedrockNexusView bedrock ? bedrock.layout() : ((JavaNexusView) holder).layout;
+    }
+
+    private static boolean isDynamicLayout(InventoryHolder holder) {
+        return holder instanceof BedrockNexusView bedrock ? bedrock.isDynamic() : ((JavaNexusView) holder).dynamic;
     }
 
     private boolean hasNexusAccess(Player player) {
@@ -820,8 +852,13 @@ public class NexusGUI implements Listener {
 
     private BooleanSupplier accessForCurrentGroup(Player player) {
         NexusMenuSession session = NexusMenuSession.open(plugin, player);
-        return () -> hasNexusAccess(player) && session.worldGroup().equals(plugin.getWorldGroupName(player))
+        return () -> session.revision() == plugin.menuRevision() && hasNexusAccess(player)
+            && session.worldGroup().equals(plugin.getWorldGroupName(player))
             && session.trackingMode() == NexusTrackingManager.resolveTrackingMode(plugin);
+    }
+
+    static boolean hasNodeLayout(InventoryView view) {
+        return isPersonalNexus(view) || view.getTopInventory().getHolder() instanceof UnbindNodesView;
     }
 
     private static NexusMenuSession sessionFor(InventoryHolder holder) {
@@ -838,6 +875,7 @@ public class NexusGUI implements Listener {
         InventoryHolder holder = view.getTopInventory().getHolder();
         NexusMenuSession session = sessionFor(holder);
         return session != null && session.isCurrent(plugin, player, view, holder.getInventory())
+            && (holder instanceof VoidFilterView || session.revision() == plugin.menuRevision())
             && session.trackingMode() == NexusTrackingManager.resolveTrackingMode(plugin) && hasNexusAccess(player);
     }
 
@@ -861,7 +899,6 @@ public class NexusGUI implements Listener {
         if (sessionFor(holder) == null) return;
 
         int rawSlot = event.getRawSlot();
-        int topSize = view.getTopInventory().getSize();
         boolean clickedTop = NexusMenuSession.isTopSlot(view, rawSlot);
         boolean wasCancelled = event.isCancelled();
         if (NexusMenuSession.protectsDisplay(event)) event.setCancelled(true);
@@ -885,373 +922,239 @@ public class NexusGUI implements Listener {
             return;
         }
 
-        BedrockNexusView bedrockView = holder instanceof BedrockNexusView bedrock ? bedrock : null;
-        boolean withdrawing = bedrockView != null && bedrockView.isWithdrawing();
-        boolean inventoryOffer = !clickedTop && player.getOpenInventory() == view && isPlayerInventoryClick(event) && tap
-            && NexusItem.isNexusItem(event.getCurrentItem()) && !BedrockNexusView.hasEmptyCursor(event);
-        if (inventoryOffer) event.setCancelled(true);
-
+        var layout = personalLayout(holder);
+        var bedrock = holder instanceof BedrockNexusView menu ? menu : null;
+        boolean withdrawing = bedrock != null && bedrock.isWithdrawing();
+        boolean emptyCursor = BedrockNexusView.hasEmptyCursor(event);
+        boolean itemOffer = player.getOpenInventory() == view && tap && isPlayerInventoryClick(event)
+            && NexusItem.isNexusItem(event.getCurrentItem()) && !emptyCursor;
+        if (itemOffer) event.setCancelled(true);
         if (!canDispatchPersonal(player, view)) return;
-        if (clickedTop) {
-            boolean bulkWithdrawal = bedrockView == null && click == ClickType.SHIFT_RIGHT
-                && BedrockNexusView.hasEmptyCursor(event) && rawSlot < topSize - BOTTOM_ROW_SIZE;
-            if (!tap && !bulkWithdrawal) return;
-            if (withdrawing && !BedrockNexusView.hasEmptyCursor(event)) return;
-        } else {
+
+        if (!clickedTop) {
             if (withdrawing || !isPlayerInventoryClick(event)) return;
-            if (inventoryOffer) {
-                handleInventoryNexusOffer(event, player, event.getCursor());
-                return;
+            switch (click) {
+                case LEFT, RIGHT -> {
+                    if (itemOffer) handleInventoryNexusOffer(event, player, event.getCursor());
+                }
+                case SHIFT_LEFT -> offerInventory(event, player, InventoryOffer.STACK);
+                case SHIFT_RIGHT -> offerInventory(event, player, InventoryOffer.MATCHING);
+                default -> { }
             }
-            if (click != ClickType.SHIFT_LEFT && click != ClickType.SHIFT_RIGHT) return;
+            return;
         }
 
-        UUID uuid = player.getUniqueId();
+        int slot = layout.slotAt(rawSlot);
+        boolean bulkWithdrawal = bedrock == null && click == ClickType.SHIFT_RIGHT && emptyCursor && slot >= 0;
+        if ((!tap && !bulkWithdrawal) || (withdrawing && !emptyCursor)) return;
+
         boolean playerSelect = plugin.getNexusTrackingManager().isPlayerSelectableTrackingEnabled();
-        boolean hasNormalNexus = hasNormalNexus(player);
+        boolean hasNexus = hasNormalNexus(player);
+        boolean dynamic = playerSelect && hasNexus;
+        if (dynamic != isDynamicLayout(holder)) {
+            refreshNexus(player, view);
+            return;
+        }
 
-        boolean useDynamicSlots = playerSelect && hasNormalNexus;
-        int slotCount = useDynamicSlots ? unlockedNetworkSlots(player) : serverDisplaySlots();
-
-        if (clickedTop) {
-            int bottomRowStart = topSize - BOTTOM_ROW_SIZE;
-            // Knowledge book icon click in bottom row
-            if (rawSlot >= bottomRowStart && rawSlot < bottomRowStart + BOTTOM_ROW_SIZE) {
-                if (rawSlot == bottomRowStart + BOTTOM_ROW_TRASH_FILTER_SLOT) {
-                    if (BedrockNexusView.hasEmptyCursor(event)) {
-                        openTrashFilterPanel(player);
-                    }
-                    return;
-                }
-                if (rawSlot == bottomRowStart + BOTTOM_ROW_UNBIND_SLOT) {
-                    if (useDynamicSlots && BedrockNexusView.hasEmptyCursor(event)) {
-                        transitionNexusPanel(player, event.getView(), () -> openUnbindNodes(player, withdrawing));
-                    }
-                    return;
-                }
-                if (rawSlot == bottomRowStart + BOTTOM_ROW_RECOVERY_SLOT) {
-                    if (BedrockNexusView.hasEmptyCursor(event)) NexusCommand.showRecovery(player, plugin);
-                    return;
-                }
-                if (rawSlot == bottomRowStart + BedrockNexusView.MODE_FOOTER_SLOT && bedrockView != null) {
-                    if (BedrockNexusView.hasEmptyCursor(event)) {
-                        BedrockNexusView.switchMode(plugin, player, view, accessForCurrentGroup(player),
-                            targetMode -> buildPersonalInventory(player, targetMode));
-                    }
-                    return;
-                }
-                if (rawSlot == bottomRowStart + BOTTOM_ROW_ENDER_CHEST_SLOT) {
-                    ItemStack icon = event.getCurrentItem();
-                    NexusEnderChest enderChest = plugin.getNexusEnderChest();
-                    if (icon != null && icon.getType() == Material.ENDER_CHEST && enderChest.canAccess(player)) {
-                        World clickedWorld = player.getWorld();
-                        BooleanSupplier canOpen = () -> player.getWorld().equals(clickedWorld)
-                            && player.hasPermission("blocknexus.use")
-                            && plugin.isWorldGroupUseAllowed(player) && enderChest.canAccess(player);
-                        Runnable open = () -> enderChest.open(player);
-                        if (!plugin.getBedrockMenuTransitions().schedule(player, view, canOpen, open)) {
-                            Bukkit.getScheduler().runTask(plugin, () -> {
-                                if (player.getOpenInventory() == view && canOpen.getAsBoolean()) open.run();
-                            });
-                        }
-                    }
-                    return;
-                }
-                if (rawSlot == bottomRowStart + BOTTOM_ROW_NETWORK_SLOT) {
-                    if (BedrockNexusView.hasEmptyCursor(event)) {
-                        plugin.getNetworkedBinsGUI().openFrom(player, event.getView());
-                    }
-                    return;
-                }
-                if (rawSlot == bottomRowStart + BOTTOM_ROW_BOOK_SLOT && bedrockView != null
-                    && BedrockNexusView.hasEmptyCursor(event)) {
-                    openBedrockInstructions(player, withdrawing);
-                }
-                return;
+        if (rawSlot >= layout.footerStart()) {
+            FooterAction action = footerAction(rawSlot - layout.footerStart());
+            if (action != null && (emptyCursor || action == FooterAction.ENDER_CHEST)) {
+                dispatchFooter(action, event, player, layout, bedrock, dynamic);
             }
+            return;
+        }
+        if (slot < 0 || (dynamic && slot >= unlockedNetworkSlots(player))) return;
 
-            int binSlot = rawSlot;
-            boolean isTrackedSlot = useDynamicSlots
-                ? binSlot >= 0 && binSlot < slotCount
-                : slotMaterialMap.containsKey(binSlot);
+        Material fixed = dynamic ? Material.AIR : fixedNodeMaterials(playerSelect).get(slot);
+        Material material = playerSelect
+            ? plugin.getNexusTrackingManager().getSlotMaterial(player.getUniqueId(), slot, fixed) : fixed;
+        if (material != null && !material.isAir() && !material.isItem()) return;
+        NodeAction action = nodeAction(event, bedrock, material, emptyCursor);
+        if (action != null) dispatchNode(action, event, player, slot, material, playerSelect, hasNexus);
+    }
 
-            if (!isTrackedSlot) {
-                ItemStack cursor = event.getCursor();
-                if (useDynamicSlots && !isEmpty(cursor) && plugin.canOfferToNexus(player, cursor)) {
-                    validateNewBinding(player, binSlot, cursor.getType());
-                }
-                return;
+    private enum InventoryOffer { STACK, MATCHING }
+
+    private enum NodeAction { OFFER, PLACE, BEDROCK_PLACE, WITHDRAW, WITHDRAW_ALL, BEDROCK_WITHDRAW }
+
+    private enum FooterAction { PREVIOUS_PAGE, NEXT_PAGE, FILTER, UNBIND, SWITCH_MODE, ENDER_CHEST, NETWORK, INSTRUCTIONS }
+
+    private static FooterAction footerAction(int control) {
+        return switch (control) {
+            case BOTTOM_ROW_PREVIOUS_PAGE_SLOT -> FooterAction.PREVIOUS_PAGE;
+            case BOTTOM_ROW_NEXT_PAGE_SLOT -> FooterAction.NEXT_PAGE;
+            case BOTTOM_ROW_TRASH_FILTER_SLOT -> FooterAction.FILTER;
+            case BOTTOM_ROW_UNBIND_SLOT -> FooterAction.UNBIND;
+            case BedrockNexusView.MODE_FOOTER_SLOT -> FooterAction.SWITCH_MODE;
+            case BOTTOM_ROW_ENDER_CHEST_SLOT -> FooterAction.ENDER_CHEST;
+            case BOTTOM_ROW_NETWORK_SLOT -> FooterAction.NETWORK;
+            case BOTTOM_ROW_BOOK_SLOT -> FooterAction.INSTRUCTIONS;
+            default -> null;
+        };
+    }
+
+    private void dispatchFooter(FooterAction action, InventoryClickEvent event, Player player,
+                                NexusNodeLayout.Page layout, BedrockNexusView bedrock, boolean dynamic) {
+        InventoryView view = event.getView();
+        switch (action) {
+            case PREVIOUS_PAGE, NEXT_PAGE -> {
+                int page = layout.index() + (action == FooterAction.PREVIOUS_PAGE ? -1 : 1);
+                if (layout.hasPage(page)) showPersonalPage(player, view, page, null);
             }
-
-            Material defaultMat = useDynamicSlots ? Material.AIR : slotMaterialMap.get(binSlot);
-            Material mat = playerSelect
-                ? plugin.getNexusTrackingManager().getSlotMaterial(uuid, binSlot, defaultMat)
-                : defaultMat;
-
-            if (mat != null && !mat.isAir() && !mat.isItem()) return;
-            if (withdrawing && !BedrockNexusView.matchesBlock(event, mat)) return;
-            if (bedrockView != null && BedrockNexusView.hasEmptyCursor(event)) {
-                if (!BedrockNexusView.matchesBlock(event, mat)) return;
-                if (withdrawing) {
-                    plugin.settleBinUse(player, mat);
-                    int stored = plugin.getStorageManager().getBinAmount(uuid, mat.name());
-                    if (stored <= 0) {
-                        refreshNexus(player, view);
-                        return;
-                    }
-                    var transfer = withdraw(player, mat, Math.min(mat.getMaxStackSize(), stored));
-                    if (transfer.unavailableNow()) return;
-                    if (transfer.accepted() > 0) {
-                        NexusSounds.playNexusOffer(player);
-                        refreshNexus(player, view);
-                    } else {
-                        player.sendMessage("\u00A77Your inventory is full.");
-                    }
-                } else if (selectPlacement(player, uuid, mat, false)) {
-                    closeAfterPlacementSelection(plugin, player, event.getView());
-                }
-                return;
-            }
-
-            // Player-select: clicking an unbound slot with items should OFFER that amount into storage
-            // (and bind the slot to that material), rather than only setting the material type.
-            if (playerSelect && (mat == null || mat == Material.AIR)) {
-                ItemStack cursor = event.getCursor();
-                if (cursor != null && cursor.getType() != Material.AIR) {
-                    if (!hasNormalNexus) {
-                        player.sendMessage("\u00A75You need the Nexus to bind blocks to nodes.");
-                        return;
-                    }
-                    if (!plugin.canOfferToNexus(player, cursor)) return;
-                    Material newMat = cursor.getType();
-
-                    if (!validateNewBinding(player, binSlot, newMat)) return;
-
-                    int cursorAmount = cursor.getAmount();
-                    int offerAmount = event.getClick().isRightClick() ? 1 : cursorAmount;
-                    var transfer = offerCursor(event, player, cursor, offerAmount, binSlot);
-                    if (transfer.unavailableNow()) return;
-                    NexusSounds.playNexusBind(player);
-
-                    if (transfer.accepted() < offerAmount) {
-                        player.sendMessage("\u00A77That node is full.");
-                    }
-
-                    refreshNexus(player, view);
-                    return;
+            case FILTER -> openTrashFilterPanel(player);
+            case UNBIND -> {
+                if (dynamic) {
+                    boolean withdrawing = bedrock != null && bedrock.isWithdrawing();
+                    transitionNexusPanel(player, view, () -> openUnbindNodes(player, withdrawing, layout));
                 }
             }
-
-            // Clicking a bound node with a matching stack on the cursor offers it into storage.
-            ItemStack cursor = event.getCursor();
-            if (cursor != null && cursor.getType() != Material.AIR) {
-                if (!hasNormalNexus) {
-                    player.sendMessage("\u00A75You need the Nexus to deposit blocks.");
-                    return;
+            case SWITCH_MODE -> {
+                if (bedrock != null) {
+                    showPersonalPage(player, view, layout.index(), !bedrock.isWithdrawing());
                 }
-                if (mat == null || mat == Material.AIR) {
-                    return;
-                }
-
-                if (!plugin.canOfferToNexus(player, cursor)) return;
-                Material offeredMat = cursor.getType();
-                if (offeredMat != mat) {
-                    player.sendMessage("\u00A75That node is bound to " + prettyName(mat) + ".");
-                    return;
-                }
-
-                int cursorAmount = cursor.getAmount();
-                int offerAmount = event.getClick().isRightClick() ? 1 : cursorAmount;
-                var transfer = offerCursor(event, player, cursor, offerAmount, -1);
-                if (transfer.unavailableNow()) return;
-
-                if (transfer.accepted() == 0) {
-                    player.sendMessage("\u00A77That node is full.");
-                    return;
-                }
-
-                NexusSounds.playNexusOffer(player);
-
-                if (transfer.accepted() < offerAmount) {
-                    player.sendMessage("\u00A77That node is full.");
-                }
-
-                refreshNexus(player, view);
-                return;
             }
-
-            if (bedrockView != null) return;
-
-            if (click == ClickType.LEFT) {
-                if (selectPlacement(player, uuid, mat, true)) {
-                    if (modeManager.isPlacementModeEnabled(uuid)) {
-                        closeAfterPlacementSelection(plugin, player, event.getView());
-                    } else {
-                        refreshNexus(player, view);
-                    }
+            case ENDER_CHEST -> {
+                ItemStack icon = event.getCurrentItem();
+                NexusEnderChest enderChest = plugin.getNexusEnderChest();
+                if (icon != null && icon.getType() == Material.ENDER_CHEST && enderChest.canAccess(player)) {
+                    World clickedWorld = player.getWorld();
+                    BooleanSupplier allowed = accessForCurrentGroup(player);
+                    plugin.getBedrockMenuTransitions().navigate(player, view,
+                        () -> player.getWorld().equals(clickedWorld) && allowed.getAsBoolean() && enderChest.canAccess(player),
+                        () -> enderChest.open(player));
                 }
-                return;
             }
-
-            boolean withdrawAll = click == ClickType.SHIFT_RIGHT;
-            if (click == ClickType.RIGHT || withdrawAll) {
-                if (mat == null || mat == Material.AIR) return;
-
-                plugin.settleBinUse(player, mat);
-                int current = plugin.getStorageManager().getBinAmount(uuid, mat.name());
-                if (!withdrawAll && playerSelect && current <= 0 && !isNetworked(uuid, mat)) {
-                    if (unbindNode(player, binSlot, mat)) refreshNexus(player, view);
-                    return;
+            case NETWORK -> plugin.getNetworkedBinsGUI().openFrom(player, view, personalMenuReturn(player, view));
+            case INSTRUCTIONS -> {
+                if (bedrock != null) {
+                    instructionsGUI.openBedrock(player, view, accessForCurrentGroup(player), personalMenuReturn(player, view));
                 }
+            }
+        }
+    }
 
-                int withdrawAmount = withdrawAll
-                    ? getMaxWithdrawAmount(player, mat, current)
-                    : Math.min(mat.getMaxStackSize(), current);
-                if (withdrawAmount <= 0) {
+    private static NodeAction nodeAction(InventoryClickEvent event, BedrockNexusView bedrock, Material material,
+                                         boolean emptyCursor) {
+        if (!emptyCursor) return NodeAction.OFFER;
+        if (bedrock != null) {
+            if (!BedrockNexusView.matchesBlock(event, material)) return null;
+            return bedrock.isWithdrawing() ? NodeAction.BEDROCK_WITHDRAW : NodeAction.BEDROCK_PLACE;
+        }
+        return switch (event.getClick()) {
+            case LEFT -> NodeAction.PLACE;
+            case RIGHT -> NodeAction.WITHDRAW;
+            case SHIFT_RIGHT -> NodeAction.WITHDRAW_ALL;
+            default -> null;
+        };
+    }
+
+    private void dispatchNode(NodeAction action, InventoryClickEvent event, Player player, int slot, Material material,
+                              boolean playerSelect, boolean hasNexus) {
+        InventoryView view = event.getView();
+        UUID id = player.getUniqueId();
+        switch (action) {
+            case OFFER -> offerNode(event, player, slot, material, playerSelect, hasNexus);
+            case PLACE, BEDROCK_PLACE -> {
+                boolean java = action == NodeAction.PLACE;
+                if (selectPlacement(player, id, material, java)) {
+                    if (!java || modeManager.isPlacementModeEnabled(id)) closeAfterPlacementSelection(plugin, player, view);
+                    else refreshNexus(player, view);
+                }
+            }
+            case WITHDRAW, WITHDRAW_ALL, BEDROCK_WITHDRAW -> withdrawNode(action, player, slot, material, playerSelect);
+        }
+    }
+
+    private void offerNode(InventoryClickEvent event, Player player, int slot, Material material, boolean playerSelect,
+                           boolean hasNexus) {
+        ItemStack cursor = event.getCursor();
+        boolean empty = material == null || material.isAir();
+        boolean bind = empty && playerSelect;
+        if (!hasNexus) {
+            player.sendMessage(bind ? "\u00A75You need the Nexus to bind blocks to nodes."
+                : "\u00A75You need the Nexus to deposit blocks.");
+            return;
+        }
+        if (empty && !bind || !plugin.canOfferToNexus(player, cursor)) return;
+        if (bind) {
+            if (!validateNewBinding(player, slot, cursor.getType())) return;
+        } else if (cursor.getType() != material) {
+            player.sendMessage("\u00A75That node is bound to " + prettyName(material) + ".");
+            return;
+        }
+
+        int amount = event.getClick() == ClickType.RIGHT ? 1 : cursor.getAmount();
+        var transfer = offerCursor(event, player, cursor, amount, bind ? slot : -1);
+        if (transfer.unavailableNow()) return;
+        if (bind) NexusSounds.playNexusBind(player);
+        else if (transfer.accepted() > 0) NexusSounds.playNexusOffer(player);
+        if (transfer.accepted() < amount) player.sendMessage("\u00A77That node is full.");
+    }
+
+    private void withdrawNode(NodeAction action, Player player, int slot, Material material,
+                              boolean playerSelect) {
+        if (material == null || material.isAir()) return;
+        var size = action == NodeAction.WITHDRAW_ALL
+            ? NexusMenuOperations.WithdrawalSize.ALL : NexusMenuOperations.WithdrawalSize.STACK;
+        switch (operations.withdrawPersonalNode(player, material, size)) {
+            case NexusMenuOperations.EmptyNode(boolean clearable) -> {
+                if (action == NodeAction.BEDROCK_WITHDRAW) {
+                    plugin.updateNetworkedBinDisplays(List.of(player.getUniqueId()), material.name());
+                } else if (action == NodeAction.WITHDRAW && playerSelect && clearable) {
+                    unbindNode(player, slot, material);
+                } else {
                     player.sendMessage("\u00A75The Nexus answers with silence.");
-                    return;
                 }
-
-                var transfer = withdraw(player, mat, withdrawAmount);
-                if (transfer.accepted() > 0) {
+            }
+            case NexusMenuOperations.InventoryFull ignored -> showInventoryFull(player);
+            case NexusMenuOperations.Withdrawn(var transfer) -> {
+                if (showTransferUnavailable(player, transfer)) return;
+                if (transfer.accepted() == 0) {
+                    showInventoryFull(player);
+                } else {
                     NexusSounds.playNexusOffer(player);
-                    refreshNexus(player, view);
                 }
             }
+        }
+    }
 
+    private void offerInventory(InventoryClickEvent event, Player player, InventoryOffer offer) {
+        ItemStack clicked = event.getCurrentItem();
+        if (isEmpty(clicked)) return;
+        if (!hasNormalNexus(player)) {
+            player.sendMessage("\u00A75You need the Nexus to deposit blocks.");
             return;
         }
+        if (!plugin.canOfferToNexus(player, clicked)) return;
 
-        if (click == ClickType.SHIFT_RIGHT) {
-            ItemStack clicked = event.getCurrentItem();
-            if (clicked == null || clicked.getType() == Material.AIR) return;
-
-            if (!hasNormalNexus) {
-                player.sendMessage("\u00A75You need the Nexus to deposit blocks.");
-                return;
+        Material material = clicked.getType();
+        var scope = bindingScope(player);
+        int unlocked = scope.mode() == NexusTrackingManager.TrackingMode.PLAYER ? unlockedNetworkSlots(player) : 0;
+        var node = operations.personalOfferSlot(scope, player.getUniqueId(), material, unlocked);
+        if (node.isEmpty()) {
+            if (scope.mode() == NexusTrackingManager.TrackingMode.PLAYER) {
+                player.sendMessage("\u00A75No unbound node remains in the Nexus.");
             }
-
-            if (!plugin.canOfferToNexus(player, clicked)) return;
-            Material mat = clicked.getType();
-
-            boolean allowed;
-            int bindingSlot = -1;
-            if (playerSelect) {
-                Integer depositSlot = plugin.getNexusTrackingManager().findOfferSlot(bindingScope(player).worldGroup(), uuid, mat, slotCount);
-                if (depositSlot != null) {
-                    Material effective = plugin.getNexusTrackingManager().getSlotMaterial(uuid, depositSlot, null);
-                    if (effective == null || effective == Material.AIR) {
-                        bindingSlot = depositSlot;
-                    }
-                    allowed = true;
-                } else {
-                    allowed = false;
-                }
-            } else {
-                allowed = trackedMaterials.contains(mat);
-            }
-
-            if (!allowed) {
-                if (playerSelect) {
-                    player.sendMessage("\u00A75No unbound node remains in the Nexus.");
-                }
-                return;
-            }
-
-            int totalMatching = 0;
-            for (ItemStack stack : player.getInventory().getStorageContents()) {
-                if (stack == null || stack.getType() != mat || !plugin.isNexusStorableItem(stack)) continue;
-                totalMatching += stack.getAmount();
-            }
-            if (totalMatching <= 0) return;
-
-            if (bindingSlot >= 0 && !validateNewBinding(player, bindingSlot, mat)) return;
-            int requested = plugin.getNexusAcceptedDepositAmount(uuid, mat, totalMatching);
-            var transfer = plugin.getStorageManager().transfer(uuid, mat.name(), requested, bindingSlot, "inventory offer",
-                accepted -> depositMatchingInventoryItems(player, mat, accepted));
-            if (showTransferUnavailable(player, transfer)) return;
-            if (transfer.accepted() == 0) {
-                player.sendMessage("\u00A77That node is full.");
-                if (bindingSlot >= 0) refreshNexus(player, view);
-                return;
-            }
-
-            if (bindingSlot >= 0) {
-                NexusSounds.playNexusBind(player);
-            } else {
-                NexusSounds.playNexusOffer(player);
-            }
-
-            if (transfer.accepted() < totalMatching) {
-                player.sendMessage("\u00A77That node is full.");
-            }
-
-            refreshNexus(player, view);
             return;
         }
+        int bindingSlot = node.getAsInt();
+        if (bindingSlot >= 0 && !validateNewBinding(player, bindingSlot, material)) return;
 
-        if (click == ClickType.SHIFT_LEFT) {
-            ItemStack clicked = event.getCurrentItem();
-
-            if (clicked == null || clicked.getType() == Material.AIR) return;
-
-            if (!hasNormalNexus) {
-                player.sendMessage("\u00A75You need the Nexus to deposit blocks.");
-                return;
-            }
-            if (!plugin.canOfferToNexus(player, clicked)) return;
-            Material mat = clicked.getType();
-            boolean allowed;
-            int bindingSlot = -1;
-            if (playerSelect) {
-                Integer depositSlot = plugin.getNexusTrackingManager().findOfferSlot(bindingScope(player).worldGroup(), uuid, mat, slotCount);
-                if (depositSlot != null) {
-                    Material effective = plugin.getNexusTrackingManager().getSlotMaterial(uuid, depositSlot, null);
-                    if (effective == null || effective == Material.AIR) {
-                        bindingSlot = depositSlot;
-                    }
-                    allowed = true;
-                } else {
-                    allowed = false;
-                }
-            } else {
-                allowed = trackedMaterials.contains(mat);
-            }
-
-            if (!allowed) {
-                if (playerSelect) {
-                    player.sendMessage("\u00A75No unbound node remains in the Nexus.");
-                }
-                return;
-            }
-
-            if (bindingSlot >= 0 && !validateNewBinding(player, bindingSlot, mat)) return;
-            int amount = clicked.getAmount();
-            int requested = plugin.getNexusAcceptedDepositAmount(uuid, mat, amount);
-            var transfer = plugin.getStorageManager().transfer(uuid, mat.name(), requested, bindingSlot,
-                "inventory slot " + event.getSlot() + " offer", accepted -> {
-                    player.getInventory().setItem(event.getSlot(), remainder(clicked, accepted));
-                    return accepted;
-                });
-            if (showTransferUnavailable(player, transfer)) return;
-            if (transfer.accepted() == 0) {
-                player.sendMessage("\u00A77That node is full.");
-                if (bindingSlot >= 0) refreshNexus(player, view);
-                return;
-            }
-
-            if (bindingSlot >= 0) {
-                NexusSounds.playNexusBind(player);
-            } else {
-                NexusSounds.playNexusOffer(player);
-            }
-
-            if (transfer.accepted() < amount) {
-                player.sendMessage("\u00A77That node is full.");
-            }
-
-            refreshNexus(player, view);
+        boolean matching = offer == InventoryOffer.MATCHING;
+        int amount = matching ? operations.matchingInventoryCount(player, material) : clicked.getAmount();
+        if (amount <= 0) return;
+        int inventorySlot = event.getSlot();
+        String description = matching ? "inventory offer" : "inventory slot " + inventorySlot + " offer";
+        IntUnaryOperator remove = matching
+            ? accepted -> operations.depositMatchingInventoryItems(player, material, accepted)
+            : accepted -> NexusMenuOperations.takeFromSlot(player, inventorySlot, clicked, accepted);
+        var transfer = operations.offer(player, material, amount, bindingSlot, description, remove);
+        if (showTransferUnavailable(player, transfer)) return;
+        if (transfer.accepted() > 0) {
+            if (bindingSlot >= 0) NexusSounds.playNexusBind(player);
+            else NexusSounds.playNexusOffer(player);
         }
+        if (transfer.accepted() < amount) player.sendMessage("\u00A77That node is full.");
     }
 
     private void rejectCreativeReplacement(InventoryCreativeEvent event, InventoryView view, InventoryHolder holder) {
@@ -1325,7 +1228,7 @@ public class NexusGUI implements Listener {
         ItemStack cursor = event.getCursor();
         if (rawSlot == TRASH_FILTER_BACK_SLOT) {
             if (isEmpty(cursor)) {
-                transitionNexusPanel(player, view, () -> openPersonalNexus(player, filter.withdrawing));
+                transitionNexusPanel(player, view, () -> openPersonalNexus(player, filter.withdrawing, filter.personalPage));
             }
             return;
         }
@@ -1391,8 +1294,9 @@ public class NexusGUI implements Listener {
         // Hold the offered sample while SQL is pending. Nothing in the writer reads Bukkit state.
         var write = storage.changeTrashFilter(playerId, slot, expected, sample,
             callback -> Bukkit.getScheduler().runTask(plugin, callback));
+        long revision = plugin.menuRevision();
         var sessionCheck = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
-            boolean valid = player.isOnline() && !player.isDead() && plugin.getNexusGUI() == this
+            boolean valid = player.isOnline() && !player.isDead() && revision == plugin.menuRevision()
                 && canDispatchPersonal(player, view) && plugin.canUseVoidFilter(player)
                 && sameTrashFilterCursor(view.getCursor(), remaining);
             if (!valid || returned != null && getInventoryCapacity(player, returned) < returned.getAmount()) write.cancel();
@@ -1481,10 +1385,7 @@ public class NexusGUI implements Listener {
 
     private DurableTransfers.Result offerCursor(InventoryClickEvent event, Player player, ItemStack cursor, int offer,
                                                 int bindingSlot) {
-        UUID id = player.getUniqueId();
-        Material material = cursor.getType();
-        int capacity = plugin.getNexusAcceptedDepositAmount(id, material, offer);
-        var transfer = plugin.getStorageManager().transfer(id, material.name(), capacity, bindingSlot, "cursor offer",
+        var transfer = operations.offer(player, cursor.getType(), offer, bindingSlot, "cursor offer",
             accepted -> {
                 event.setCursor(remainder(cursor, accepted));
                 return accepted;
@@ -1493,83 +1394,20 @@ public class NexusGUI implements Listener {
         return transfer;
     }
 
-    DurableTransfers.Result withdraw(Player player, Material material, int requested) {
-        int capacity = getMaxWithdrawAmount(player, material, requested);
-        var transfer = plugin.getStorageManager().transfer(player.getUniqueId(), material.name(), -capacity, -1,
-            "inventory withdrawal", accepted -> deliverWithdrawal(player, material, accepted));
-        showTransferUnavailable(player, transfer);
-        return transfer;
+    private static void showInventoryFull(Player player) {
+        player.sendMessage("\u00A77Your inventory is full.");
     }
 
-    static int deliverWithdrawal(Player player, Material material, int accepted) {
-        var leftovers = player.getInventory().addItem(new ItemStack(material, accepted));
-        return accepted - leftovers.values().stream().mapToInt(ItemStack::getAmount).sum();
+    DurableTransfers.Result withdraw(Player player, Material material, int requested) {
+        var transfer = operations.withdraw(player, material, requested);
+        showTransferUnavailable(player, transfer);
+        return transfer;
     }
 
     static boolean showTransferUnavailable(Player player, DurableTransfers.Result transfer) {
         if (!transfer.unavailableNow()) return false;
         player.sendMessage("\u00A75The Nexus could not record this transfer. Please try again later.");
         return true;
-    }
-
-    static ItemStack remainder(ItemStack original, int removed) {
-        int amount = original.getAmount() - removed;
-        if (amount <= 0) return null;
-        ItemStack stack = original.clone();
-        stack.setAmount(amount);
-        return stack;
-    }
-
-    static int getMaxWithdrawAmount(Player player, Material material, int available) {
-        if (player == null || material == null || available <= 0) return 0;
-
-        return Math.min(available, getInventoryCapacity(player, new ItemStack(material)));
-    }
-
-    private static int getInventoryCapacity(Player player, ItemStack template) {
-        int capacity = 0;
-        int maxStack = Math.min(template.getMaxStackSize(), player.getInventory().getMaxStackSize());
-        for (ItemStack stack : player.getInventory().getStorageContents()) {
-            if (stack == null || stack.getType() == Material.AIR) {
-                capacity += maxStack;
-                continue;
-            }
-            if (!template.isSimilar(stack)) continue;
-
-            int room = maxStack - stack.getAmount();
-            if (room > 0) {
-                capacity += room;
-            }
-        }
-
-        return capacity;
-    }
-
-    private int depositMatchingInventoryItems(Player player, Material material, int acceptedAmount) {
-        if (player == null || material == null || acceptedAmount <= 0) return 0;
-
-        int remaining = acceptedAmount;
-        int removed = 0;
-        ItemStack[] contents = player.getInventory().getStorageContents();
-        for (int slot = 0; slot < contents.length && remaining > 0; slot++) {
-            ItemStack stack = contents[slot];
-            if (stack == null || stack.getType() != material || !plugin.isNexusStorableItem(stack)) continue;
-
-            int taken = Math.min(stack.getAmount(), remaining);
-            removed += taken;
-            remaining -= taken;
-
-            if (taken >= stack.getAmount()) {
-                contents[slot] = null;
-            } else {
-                ItemStack updated = stack.clone();
-                updated.setAmount(stack.getAmount() - taken);
-                contents[slot] = updated;
-            }
-        }
-
-        player.getInventory().setStorageContents(contents);
-        return removed;
     }
 
     @EventHandler
@@ -1598,15 +1436,14 @@ public class NexusGUI implements Listener {
             || !canDispatchPersonal(player, view) || event.getNewItems().size() != 1
             || holder instanceof BedrockNexusView bedrock && bedrock.isWithdrawing()) return;
 
-        int slot = event.getRawSlots().iterator().next();
-        if (slot >= view.getTopInventory().getSize() - BOTTOM_ROW_SIZE || !hasNormalNexus(player)) return;
+        int slot = personalLayout(holder).slotAt(event.getRawSlots().iterator().next());
+        if (slot < 0 || !isDynamicLayout(holder) || !hasNormalNexus(player)) return;
         ItemStack stack = event.getOldCursor();
         if (isEmpty(stack) || NexusPlacementListener.isPlacementPreview(stack) || !plugin.canOfferToNexus(player, stack)) return;
 
         if (editBinding(player, slot, stack.getType())) {
             NexusSounds.playNexusBind(player);
             player.sendMessage("\u00A77Bound " + prettyName(stack.getType()) + " to node " + (slot + 1) + ".");
-            refreshNexus(player, view);
         }
     }
 

@@ -9,13 +9,16 @@
   <name>Block Nexus</name>
   <licenses>
     <license>
-      <name>Tome of Echoes Proprietary License</name>
+      <name>All Rights Reserved License</name>
       <distribution>repo</distribution>
     </license>
   </licenses>
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <!-- Bytecode target. The Minecraft server distribution determines its own JDK requirement. -->
     <java.version>21</java.version>
+    <minecraft.api.version>1.21.11</minecraft.api.version>
+    <geyser.api.version>2.12.1-SNAPSHOT</geyser.api.version>
     <mockito.version>5.19.0</mockito.version>
     <sqlite.jdbc.version>3.46.0.1</sqlite.jdbc.version>
     <mariadb.jdbc.version>4.0.0</mariadb.jdbc.version>
@@ -52,7 +55,7 @@
     <dependency>
       <groupId>org.geysermc.geyser</groupId>
       <artifactId>api</artifactId>
-      <version>2.12.1-SNAPSHOT</version>
+      <version>${geyser.api.version}</version>
       <scope>provided</scope>
     </dependency>
     <dependency>

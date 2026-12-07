@@ -1,7 +1,7 @@
 name: BlockNexus
 version: ${project.version}
 main: com.example.blocknexus.NexusPlugin
-api-version: 1.21
+api-version: '${minecraft.api.version}'
 description: Store and place building blocks with a Nexus and connect nodes into networks
 author: Shraeder
 softdepend: [Geyser-Spigot, floodgate, Multiverse-Core, Multiverse-NetherPortals, Multiverse-Inventories]
@@ -11,7 +11,7 @@ libraries:
 
 commands:
   nexus:
-    description: Block Nexus player command
+    description: Get a Block Nexus, view leaderboards, or manage Nexus preferences and stored blocks
     usage: /nexus <give|leaderboard|cull|sound|recover> ...
   nexusadmin:
     description: Block Nexus admin tools
@@ -51,11 +51,11 @@ permissions:
     default: true
 
   blocknexus.upgrade.diamond:
-    description: Allows the Nexus crafting upgrade
+    description: Allows the configured diamond-block crafting upgrade
     default: true
 
   blocknexus.leaderboard:
-    description: Allows viewing the storage leaderboard
+    description: Allows viewing the current and lifetime storage leaderboards
     default: true
 
   blocknexus.cull:
@@ -103,7 +103,7 @@ permissions:
     default: op
 
   blocknexus.reload:
-    description: Allows reloading Block Nexus
+    description: Compatibility alias for blocknexus.admin.reload
     default: op
     children:
       blocknexus.admin.reload: true

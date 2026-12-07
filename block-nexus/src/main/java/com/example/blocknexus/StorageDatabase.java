@@ -15,8 +15,12 @@ import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 final class StorageDatabase {
+    private static final long WRITER_IDLE_CHECK_NANOS = TimeUnit.SECONDS.toNanos(1);
     private static final Set<String> MYSQL_SSL_MODES = Set.of("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY");
     private static final Set<String> MARIADB_SSL_MODES = Set.of("disable", "allow", "trust", "verify-ca", "verify-full");
 
@@ -45,6 +49,25 @@ final class StorageDatabase {
     private final String url;
     private final Driver packagedDriver;
     private final Properties properties = new Properties();
+
+    private static final class WriterSession {
+        private final Connection connection;
+        private long lastUsed;
+
+        WriterSession(Connection connection) {
+            this.connection = connection;
+        }
+    }
+
+    @FunctionalInterface
+    interface WriterQuery<T, E extends Exception> {
+        T run(Connection connection) throws SQLException, E;
+    }
+
+    @FunctionalInterface
+    interface WriterUpdate {
+        void run(Connection connection) throws SQLException;
+    }
 
     StorageDatabase(JavaPlugin plugin) {
         this(plugin, configuredType(plugin.getConfig()));
@@ -111,6 +134,12 @@ final class StorageDatabase {
         return "jdbc:" + type() + "://" + host + ":" + settings.port() + "/" + settings.database();
     }
 
+    static boolean hasConfiguredPassword(FileConfiguration config) {
+        // Both sections can be needed to recover or migrate, regardless of the active backend.
+        return !config.getString("storage.mysql.password", "").isEmpty()
+            || !config.getString("storage.mariadb.password", "").isEmpty();
+    }
+
     boolean matchesConfiguration(FileConfiguration config) {
         return settings.equals(Settings.read(config, configuredType(config)));
     }
@@ -152,10 +181,141 @@ final class StorageDatabase {
     }
 
     Connection openConnection() throws SQLException {
-        if (packagedDriver != null) {
-            return packagedDriver.connect(url, properties);
+        try {
+            Connection connection = packagedDriver == null ? DriverManager.getConnection(url, properties)
+                : packagedDriver.connect(url, properties);
+            if (connection == null) throw new SQLException("The selected JDBC driver did not accept the configured protocol");
+            if (!isRemote()) {
+                try {
+                    configureSqlite(connection);
+                } catch (SQLException failure) {
+                    try {
+                        connection.close();
+                    } catch (SQLException closeFailure) {
+                        failure.addSuppressed(closeFailure);
+                    }
+                    throw failure;
+                }
+            }
+            return connection;
+        } catch (SQLException failure) {
+            if (!isRemote()) throw failure;
+            throw remoteConnectionFailure(name(), failure);
         }
-        return DriverManager.getConnection(url, properties);
+    }
+
+    OrderedWriter newWriter() {
+        return new OrderedWriter();
+    }
+
+    final class OrderedWriter extends ThreadPoolExecutor {
+        private WriterSession session;
+
+        private OrderedWriter() {
+            super(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), worker -> {
+                Thread thread = new Thread(worker, "BlockNexus-Storage-" + name());
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+
+        void update(WriterUpdate update) throws SQLException {
+            query(connection -> {
+                update.run(connection);
+                return null;
+            });
+        }
+
+        <T, E extends Exception> T query(WriterQuery<T, E> query) throws SQLException, E {
+            boolean completed = false;
+            try {
+                if (session != null && !isWriterUsable()) closeConnection();
+                if (session == null) {
+                    session = new WriterSession(openConnection());
+                    if (!isRemote()) useSqliteNormalSync(session.connection);
+                }
+
+                T value = query.run(session.connection);
+                completed = true;
+                resetSession();
+                return value;
+            } finally {
+                // A failed operation may have reached the server. The caller decides whether to retry it.
+                if (!completed) closeConnection();
+            }
+        }
+
+        private boolean isWriterUsable() {
+            try {
+                return !session.connection.isClosed()
+                    && (!isRemote() || System.nanoTime() - session.lastUsed < WRITER_IDLE_CHECK_NANOS
+                        || session.connection.isValid(1));
+            } catch (SQLException disconnected) {
+                return false;
+            }
+        }
+
+        private void resetSession() {
+            try {
+                if (!session.connection.getAutoCommit()) {
+                    session.connection.rollback();
+                    session.connection.setAutoCommit(true);
+                    if (!isRemote()) useSqliteNormalSync(session.connection);
+                }
+                session.lastUsed = System.nanoTime();
+            } catch (SQLException cleanupFailure) {
+                // Retire the connection while preserving the operation's successful result.
+                closeConnection();
+            }
+        }
+
+        // Called on the writer thread, or after its last queued task during termination.
+        void closeConnection() {
+            WriterSession retired = session;
+            session = null;
+            if (retired == null) return;
+            try (Connection connection = retired.connection) {
+                if (!connection.isClosed() && !connection.getAutoCommit()) connection.rollback();
+            } catch (SQLException ignored) {
+                // A closed connection is never reused.
+            }
+        }
+
+        @Override
+        protected void terminated() {
+            closeConnection();
+        }
+    }
+
+    static SQLException remoteConnectionFailure(String backend, SQLException failure) {
+        // Driver messages and causes can include account details.
+        return new RemoteConnectionException("Could not connect to " + backend + sqlDiagnostic(failure)
+            + ". Check the storage connection settings and database access.",
+            failure.getSQLState(), failure.getErrorCode());
+    }
+
+    private static final class RemoteConnectionException extends SQLException {
+        private RemoteConnectionException(String message, String state, int code) {
+            super(message, state, code);
+        }
+    }
+
+    static String startupFailureDetail(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof RemoteConnectionException connection) return connection.getMessage();
+            if (cause instanceof SQLException sql) {
+                return "Database operation failed" + sqlDiagnostic(sql)
+                    + ". Check database access and storage settings. Keep the original database available if migrating.";
+            }
+        }
+        return failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();
+    }
+
+    private static String sqlDiagnostic(SQLException failure) {
+        String state = failure.getSQLState();
+        return state != null && state.matches("[0-9A-Z]{5}")
+            ? " (SQLSTATE " + state + ", code " + failure.getErrorCode() + ")"
+            : failure.getErrorCode() == 0 ? "" : " (database code " + failure.getErrorCode() + ")";
     }
 
     Connection openExistingConnection() throws SQLException {
@@ -165,13 +325,21 @@ final class StorageDatabase {
         return openConnection();
     }
 
-    void configureSqliteConnection(Connection connection) {
-        if (isRemote()) return;
-
+    private static void configureSqlite(Connection connection) throws SQLException {
         try (Statement statement = connection.createStatement()) {
-            statement.execute("PRAGMA journal_mode=WAL;");
-            statement.execute("PRAGMA synchronous=NORMAL;");
-        } catch (SQLException ignored) {
+            statement.execute("PRAGMA busy_timeout=5000");
+            try (var result = statement.executeQuery("PRAGMA journal_mode=WAL")) {
+                if (!result.next() || !"wal".equalsIgnoreCase(result.getString(1))) {
+                    throw new SQLException("SQLite could not enable WAL for the Nexus");
+                }
+            }
+            statement.execute("PRAGMA synchronous=FULL");
+        }
+    }
+
+    private static void useSqliteNormalSync(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("PRAGMA synchronous=NORMAL");
         }
     }
 

@@ -75,7 +75,7 @@ final class StorageMigration {
             config.set("endpoint", endpoint);
             config.set("dataset", dataset.toString());
             if (pendingReset != null) config.set("pending-reset", pendingReset.toString());
-            NexusPlugin.writeConfig(config, file);
+            NexusConfiguration.writeConfig(config, file);
         }
 
         boolean matches(StorageDatabase database) {

@@ -38,62 +38,87 @@ final class NexusEnderChest implements Listener {
     static final String VIBRATIONS_PATH = "nexus.ender-chest.vibrations";
     private static final NamespacedKey LOCKED_MODEL = NexusPlugin.nexusKey("locked_ender_chest");
     private static final String UNLOCK_MESSAGE = "\u00A75Deep within the Nexus, a trace of the End lingers.";
-    private static final long UNLOCK_MESSAGE_REFRESH_TICKS = 40L;
 
     private final Map<UUID, InventoryView> openViews = new HashMap<>();
     private final Logger logger;
     private final String resetId;
+    private final VibrationLookup vibrationLookup;
+    private boolean vibrationProbed;
     private VibrationEmitter vibrations;
 
+    private enum State { HIDDEN, SPECTATOR, ANCHOR_UNAVAILABLE, VIBRATIONS_UNAVAILABLE, LOCKED, READY }
+
+    private record Shortcut(State state, String anchorName) {}
+
     NexusEnderChest(Logger logger, UUID reset) {
+        this(logger, reset, NexusEnderChest::findVibrationEmitter);
+    }
+
+    NexusEnderChest(Logger logger, UUID reset, VibrationLookup vibrationLookup) {
         this.logger = logger;
         this.resetId = reset == null ? null : reset.toString();
-        try {
-            vibrations = findVibrationEmitter();
-        } catch (ReflectiveOperationException | LinkageError e) {
-            logger.log(Level.WARNING, "This server does not support Nexus Ender Chest vibrations.", e);
-        }
+        this.vibrationLookup = vibrationLookup;
     }
 
     boolean canAccess(Player player) {
-        World unlockWorld = availableUnlockWorld(player);
-        return unlockWorld != null && hasCrafted(player, unlockWorld);
+        return shortcut(player).state() == State.READY;
     }
 
     ItemStack menuButton(Player player) {
-        if (!shortcutAvailable(player)) return null;
-        var anchor = NexusPlugin.getInstance().getEnderChestAnchor(player.getWorld());
-        World unlockWorld = anchor.loadedWorld();
+        Shortcut shortcut = shortcut(player);
+        if (shortcut.state() == State.HIDDEN) return null;
+
         ItemStack button = new ItemStack(Material.ENDER_CHEST);
-        List<String> lore;
-        String label = null;
-        if (unlockWorld == null) {
-            label = "Ender Chest Unavailable";
-            lore = List.of("\u00A77Load " + anchor.name() + " to use this shortcut.");
-        } else if (!hasCrafted(player, unlockWorld)) {
-            label = "Ender Chest Locked";
-            lore = List.of("\u00A77Craft an Ender Chest", "\u00A77to unlock this shortcut.");
-        } else if (vibrationsEnabled()) {
-            lore = List.of("\u00A7eOpening or closing this chest", "\u00A7ecan trigger nearby sculk sensors.");
-        } else {
-            return button;
-        }
         ItemMeta meta = button.getItemMeta();
-        if (label != null) {
+        List<String> lore = switch (shortcut.state()) {
+            case SPECTATOR -> List.of("\u00A77Leave Spectator mode to use this shortcut.");
+            case ANCHOR_UNAVAILABLE -> List.of("\u00A77Load " + shortcut.anchorName() + " to use this shortcut.");
+            case VIBRATIONS_UNAVAILABLE -> List.of("\u00A77This server cannot emit the configured sculk vibrations.");
+            case LOCKED -> List.of("\u00A77Craft an Ender Chest", "\u00A77to unlock this shortcut.");
+            case READY -> vibrationsEnabled()
+                ? List.of("\u00A7eOpening or closing this chest", "\u00A7ecan trigger nearby sculk sensors.") : List.of();
+            case HIDDEN -> throw new IllegalStateException("Hidden Ender Chest shortcut");
+        };
+        if (shortcut.state() != State.READY) {
+            String label = shortcut.state() == State.LOCKED ? "Ender Chest Locked" : "Ender Chest Unavailable";
             meta.setItemModel(LOCKED_MODEL);
             meta.setDisplayName("\u00A7c\u00A7o" + label);
         }
-        meta.setLore(lore);
-        button.setItemMeta(meta);
+        if (!lore.isEmpty()) {
+            meta.setLore(lore);
+            button.setItemMeta(meta);
+        }
         return button;
     }
 
-    private boolean shortcutAvailable(Player player) {
-        return player.hasPermission("blocknexus.enderchest") && (!vibrationsEnabled() || vibrations != null);
+    private Shortcut shortcut(Player player) {
+        NexusPlugin plugin = NexusPlugin.getInstance();
+        if (!hasPermission(player, plugin)) return new Shortcut(State.HIDDEN, null);
+        if (player.getGameMode() == GameMode.SPECTATOR) return new Shortcut(State.SPECTATOR, null);
+
+        var anchor = plugin.getEnderChestAnchor(player.getWorld());
+        World unlockWorld = anchor.loadedWorld();
+        if (unlockWorld == null) return new Shortcut(State.ANCHOR_UNAVAILABLE, anchor.name());
+        if (!vibrationAvailable(vibrationsEnabled())) return new Shortcut(State.VIBRATIONS_UNAVAILABLE, anchor.name());
+        return new Shortcut(hasCrafted(player, unlockWorld) ? State.READY : State.LOCKED, anchor.name());
     }
 
-    private World availableUnlockWorld(Player player) {
-        return shortcutAvailable(player) ? NexusPlugin.getInstance().getEnderChestUnlockWorld(player.getWorld()) : null;
+    private static boolean hasPermission(Player player, NexusPlugin plugin) {
+        return player.isOnline() && player.hasPermission("blocknexus.enderchest") && player.hasPermission("blocknexus.use")
+            && plugin.isWorldGroupUseAllowed(player);
+    }
+
+    boolean vibrationAvailable(boolean enabled) {
+        if (!enabled) return true;
+        if (!vibrationProbed) {
+            vibrationProbed = true;
+            try {
+                vibrations = vibrationLookup.find();
+            } catch (ReflectiveOperationException | LinkageError failure) {
+                logger.log(Level.WARNING, "This server does not support Nexus Ender Chest vibrations.", failure);
+            }
+        }
+        return vibrations != null;
     }
 
     private boolean hasCrafted(Player player, World unlockWorld) {
@@ -113,7 +138,7 @@ final class NexusEnderChest implements Listener {
         var anchor = plugin.getEnderChestAnchor(player.getWorld());
         World unlockWorld = anchor.loadedWorld();
         if (unlockWorld == null) {
-            if (shortcutAvailable(player)) {
+            if (hasPermission(player, plugin) && vibrationAvailable(vibrationsEnabled())) {
                 plugin.sendActionBar(player, "\u00A75Load " + anchor.name() + " to earn the Ender Chest shortcut.");
             }
             return;
@@ -127,12 +152,7 @@ final class NexusEnderChest implements Listener {
 
         if (canAccess(player)) {
             NexusSounds.playEnderChestUnlock(player);
-            plugin.sendActionBar(player, UNLOCK_MESSAGE);
-            plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
-                if (player.isOnline() && unlockWorld.equals(availableUnlockWorld(player))) {
-                    plugin.sendActionBar(player, UNLOCK_MESSAGE);
-                }
-            }, UNLOCK_MESSAGE_REFRESH_TICKS);
+            player.sendMessage(UNLOCK_MESSAGE);
         }
     }
 
@@ -145,9 +165,14 @@ final class NexusEnderChest implements Listener {
     }
 
     void open(Player player) {
+        if (!canAccess(player)) return;
         InventoryView view = player.openInventory(player.getEnderChest());
-        if (view == null || player.getOpenInventory() != view || view.getTopInventory().getType() != InventoryType.ENDER_CHEST
-            || player.getGameMode() == GameMode.SPECTATOR) return;
+        if (view == null || player.getOpenInventory() != view || view.getTopInventory().getType() != InventoryType.ENDER_CHEST) return;
+        // InventoryOpenEvent listeners can change permissions or move the player during the open.
+        if (!canAccess(player)) {
+            player.closeInventory();
+            return;
+        }
 
         UUID playerId = player.getUniqueId();
         openViews.put(playerId, view);
@@ -173,12 +198,13 @@ final class NexusEnderChest implements Listener {
         if (vibrationsEnabled() && !emitVibration(player, event, origin)) return false;
 
         float pitch = 0.9f + ThreadLocalRandom.current().nextFloat() * 0.1f;
+        // The shortcut opens a real container. Its world sound is independent of personal Nexus effects.
         origin.getWorld().playSound(origin, sound, SoundCategory.BLOCKS, 0.5f, pitch);
         return true;
     }
 
     private boolean emitVibration(Player player, GameEvent event, Location origin) {
-        if (vibrations == null) return false;
+        if (!vibrationAvailable(true)) return false;
         try {
             vibrations.emit(player, event, origin);
             return true;
@@ -216,7 +242,12 @@ final class NexusEnderChest implements Listener {
     }
 
     @FunctionalInterface
-    private interface VibrationEmitter {
+    interface VibrationLookup {
+        VibrationEmitter find() throws ReflectiveOperationException;
+    }
+
+    @FunctionalInterface
+    interface VibrationEmitter {
         void emit(Player player, GameEvent event, Location origin) throws ReflectiveOperationException;
     }
 }

@@ -5,7 +5,7 @@ Block Nexus is a Paper and Spigot plugin for storing building blocks outside nor
 ## Features
 
 - Nexus item with custom lore, sounds, and GUI.
-- Player-select tracking mode with bindable Nodes.
+- Player tracking mode with bindable Nodes.
 - Server-defined tracking mode driven by `tracking.server-bins.materials`.
 - Nexus Node Networks that combine stock from connected nodes while tracking each node's balance.
 - Direct block placement from stored blocks.
@@ -19,9 +19,18 @@ Block Nexus is a Paper and Spigot plugin for storing building blocks outside nor
 
 ## Requirements
 
-- Java 21 or newer.
-- Paper or Spigot for Minecraft 1.21.x.
-- Maven for local builds.
+- Maven and a JDK that can compile the plugin for Java 21. The Minecraft server may require a newer Java runtime.
+- The plugin declares Minecraft API 1.21.11 and compiles against Spigot API 26.1.1-R0.1-SNAPSHOT. Use a tested server combination below when pack delivery is required.
+
+### Release compatibility
+
+| Minecraft server | Server JDK used | Pack delivery verified |
+| --- | --- | --- |
+| Minecraft 26.3, Paper 26.3 build 227 | Eclipse Temurin 26.0.2.1 | Java 26.3 protocol client verified offers, exact downloads, and required-pack rejection with direct, reverse-proxied HTTP, and external hosting tested. |
+| Minecraft 26.3, Paper 26.3 build 227 with Geyser-Spigot 2.12.1 build 1313 | Eclipse Temurin 26.0.2.1 | Bedrock 1.26.60 protocol client (2225) received pack 1.0.2 and the matching pack stack. Geyser enforced pack refusal. |
+| Minecraft 1.21.11, Spigot build 4598 | Eclipse Temurin 26.0.2.1 | Plugin startup, exact Java ZIP over embedded HTTP, and conditional GET. In-game pack offers and Geyser on Spigot were untested. |
+
+This matrix records pack protocol tests. Graphical clients, standalone Geyser, Floodgate, Minecraft connection proxies, public HTTPS routes, and other Minecraft, server, Java or Geyser combinations are unverified for this release. The Java ZIP declares resource pack formats 75 through 97.1. A matching format is separate from server and plugin compatibility.
 
 ## Build
 
@@ -43,21 +52,27 @@ target/BlockNexus-1.0.0.jar
 4. Edit the generated files in `plugins/BlockNexus/` if needed.
 5. Run `/nexusadmin reload` after config changes, or restart the server.
 
-The Variant 45 resource packs give the Nexus its cube appearance on both editions.
+### Java resource pack
 
-Block Nexus hosts its bundled Java pack and requires it when Java players join. The plugin uses the hostname from each player's Minecraft connection and serves the ZIP over TCP port `31649` by default. Make that TCP port reachable from the player's computer. Java players download the pack over HTTP separately from their Minecraft connection. Geyser serves the bundled Bedrock pack to Bedrock players.
+Block Nexus validates and exports the bundled ZIP to `plugins/BlockNexus/resource-packs/block-nexus-java.zip` on startup. The startup log reports its SHA-1 and whether delivery is embedded, external, disabled or unavailable.
 
-If a proxy or hosting service uses a separate public URL, set it in `plugins/BlockNexus/resource-packs.yml`. Use `port: 0` if another HTTP server hosts the ZIP exported to `plugins/BlockNexus/resource-packs/block-nexus-java.zip`. For embedded hosting, the configured URL path must end in `/block-nexus-java.zip`.
+Java pack offers are enabled and required by default. The embedded host uses TCP port `31649` by default and offers a URL based on each Java client's login hostname. The client must be able to reach the HTTP port independently of its Minecraft connection. The host supports GET, HEAD, and conditional requests with the ZIP's SHA-1 as its ETag. It bounds its worker count, request queue, and response time.
+
+For an external host, serve the exact exported ZIP at a versioned public URL. Use the same URL for unchanged bytes and a new URL when the ZIP changes. Check the URL and SHA-1 from the client network before enabling required delivery. Block Nexus reports the configured delivery mode without probing or replacing an external host.
 
 ```yaml
 java:
-  url: 'https://example.com/block-nexus-java.zip'
+  url: 'https://example.com/packs/v1/block-nexus-java.zip'
   port: 0
 ```
 
-With automatic hosting, `java.port` changes the download port and `java.bind-address` overrides the Minecraft server's bind address. Set `java.required: false` to allow players to decline, or `java.enabled: false` to turn off the plugin's Java pack delivery. Restart the server after changing these settings.
+For an HTTP reverse proxy, set its public `java.url` and a nonzero `java.port`. The URL path must end in `/block-nexus-java.zip`. Forward that path to the embedded listener, which defaults to loopback when a URL is configured. Set `java.bind-address` to override the bind address. Set `java.required: false` to allow players to decline or `java.enabled: false` to disable the plugin's offer and keep exporting the ZIP. Restart after changes to `plugins/BlockNexus/resource-packs.yml`.
 
-With a compatible Geyser-Spigot installation on the same server and custom content enabled, the plugin installs the Bedrock pack and its item mappings on startup. Geyser offers the pack on connect. Set `gameplay.force-resource-packs: true` in Geyser's `config.yml` and restart Geyser to require the pack. This setting applies to every Bedrock resource pack offered by Geyser. Supported Geyser builds use the native full-block renderer for the Nexus hotbar icon and held model.
+### Bedrock resource pack
+
+With Geyser-Spigot enabled on the same server, Block Nexus validates the archive, both mappings, and their asset references before replacing the Geyser outputs. The export writes `packs/block-nexus.mcpack`, `custom_mappings/block-nexus.json`, and `custom_mappings/block-nexus-books.json` in the Geyser-Spigot data folder. Geyser offers the Bedrock pack to clients. Check Geyser's log and connect with a Bedrock client to verify delivery. Enable `gameplay.enable-custom-content` in Geyser and restart to load the mappings. Geyser's `gameplay.force-resource-packs: true` requires every pack it offers.
+
+Block Nexus keeps the manifest UUID and version when the pack assets are identical. When changing Bedrock assets or mappings for release, keep the pack UUID and bump both the header and resource module versions together. Publish the pack and its two mappings as a set. Block Nexus uses a rollback journal for these three files and restores an interrupted export on the next startup before Geyser loads them. Keep the journal in place if automatic recovery reports an error.
 
 ## Getting the Nexus
 
@@ -101,7 +116,7 @@ Inside the GUI:
 - Sneak and attack while holding the selected block to exit placement mode.
 - Hover over the Instructions book in the bottom row on Java. Tap it on Bedrock.
 - Craft an Ender Chest to unlock its shortcut in the personal Nexus. Each player earns their own unlock, shared within a Multidimensional Nexus or linked Overworld, Nether, and End.
-- Opening or closing the shortcut plays the usual Ender Chest sound and emits a vibration at your position. The shortcut is available on servers where the plugin can emit those vibrations.
+- Opening or closing the shortcut can trigger nearby sculk sensors. Set `nexus.ender-chest.vibrations: false` to turn off vibrations or use the shortcut on servers without vibration support.
 
 In player tracking mode, open **Unbind Node** from the Nexus footer and select an empty, private node to release its block binding. Withdraw any stored blocks and disconnect networked nodes first. On Java, you can also right-click an empty, private node to unbind it. Locked nodes are shown as Ender Pearls.
 
@@ -111,7 +126,7 @@ Open **Node Networking** from the Nexus footer. Select a standalone node to go s
 
 An invite expires after five minutes. Recipients with a Nexus get a notification when invited or when they log in with a pending invite. A recipient who picks up or receives a Nexus gets the notification while the invitation is still pending.
 
-In player-select mode, connecting uses the matching node or binds an unlocked empty node. A player can connect to separate networks for different block types.
+In player tracking mode, connecting uses the matching node or binds an unlocked empty node. A player can connect to separate networks for different block types.
 
 The **Network balance** is the stock available to all connected nodes. Hover over a member in **Node Network Members** to see their live deposit total, withdrawal total, and node balance. Deposits credit your balance. Withdrawals and placement debit your balance and can take it below zero when the network has stock available. The member screen shows negative balances in red.
 
@@ -133,7 +148,7 @@ If a player has a Nexus and the `blocknexus.autodeposit` permission, picked-up t
 
 In Creative, the Nexus voids those pickups just like the Void Filter. They do not count toward storage or deposit totals.
 
-On Paper and Spigot, automatic deposits, overflow culling, and the Void Filter require room for at least one item from the stack. If none can fit, the stack stays on the ground until the player makes room.
+On Paper 26.3, when no other plugin has registered a later pickup handler or a late attempt handler, eligible blocks go directly into the Nexus even with a full inventory. Vanilla handles any remainder on a subsequent pickup attempt. If a plugin has one of those handlers, or the attempt event is unavailable, Block Nexus uses the existing inventory-first flow with those protections. The Void Filter, Creative voiding, and overflow culling still require room for at least one item from the stack.
 
 - In player mode, the material must already be bound to one of that player's Nodes.
 - In server mode, the material must be listed in `tracking.server-bins.materials`.
@@ -153,7 +168,7 @@ Nexus capacity is controlled by:
 
 ```yaml
 nexus:
-  slots:
+  bins:
     base: 1
     max: 18
 ```
@@ -270,6 +285,7 @@ World group feature keys:
 - `use`
 - `place`
 - `autodeposit`
+- `void-filter`
 - `cull`
 - `leaderboard`
 - `upgrade`
@@ -334,6 +350,14 @@ storage:
     ssl-mode: verify-full
 ```
 
+### Configuration backups and database credentials
+
+When startup or reload upgrades an existing configuration, Block Nexus first copies the entire previous `config.yml` to `plugins/BlockNexus/config.yml.bak-YYYYMMDD-HHMMSS` (with a suffix if needed). If it cannot make the copy, it leaves `config.yml` in place. The console identifies the backup by filename and warns when either the MySQL or MariaDB password field is populated, including when SQLite is active. The copy retains both remote sections, comments, and any other values. Treat every copy as sensitive. `storage-state.yml` records the active database endpoint and dataset ID without the database username or password.
+
+Limit access to the plugin directory, its copies, and off-server backups to the Minecraft service account and administrators who need them. Check the file and parent directory permissions or ACLs, and encrypt off-server copies. Leave configuration files and backups out of support bundles. Share only a redacted copy when troubleshooting.
+
+Keep a recoverable copy while you are validating an upgrade or switching backends. If you need the previous settings, stop the server and restore the matching settings with the current valid credentials before starting it again. Keep the previous database available until migration and pending transfers are confirmed. After recovery is no longer needed, have an authorized administrator retire expired copies according to your retention policy, including exported copies. Rotate an exposed credential at the database and update the active configuration; old copies can still contain the previous value. Block Nexus keeps existing copies until an operator retires them.
+
 ### Switching storage types
 
 1. Start Block Nexus on its current storage at least once so it can record the active database.
@@ -361,7 +385,7 @@ Network membership and deposit and withdrawal totals are stored alongside the in
 2. Run `/nexusadmin reset-database confirm` from the console or with `blocknexus.admin.reset-database`.
 3. Restart the Minecraft server using the same storage settings. Use `/nexusadmin reset-database cancel` before restarting to cancel.
 
-The reset clears block quantities in all tracking modes and world groups, Node assignments and networks, upgrades, player preferences and Trash Filters, lifetime leaderboard totals, admin audit history, and Ender Chest shortcut unlocks. Players can unlock the shortcut again by crafting an Ender Chest. Their Ender Chest contents are kept. The reset applies to the active Block Nexus database. Your plugin configuration, world-group definitions, and Minecraft world and player files are kept. A reset starts a new dataset. If you later switch to a previously used backend, configure a fresh database there.
+The reset clears block quantities in all tracking modes and world groups, Node assignments and networks, upgrades, player preferences and Void Filters, lifetime leaderboard totals, admin audit history, and Ender Chest shortcut unlocks. Players can unlock the shortcut again by crafting an Ender Chest. Their Ender Chest contents are kept. The reset applies to the active Block Nexus database. Your plugin configuration, world-group definitions, and Minecraft world and player files are kept. A reset starts a new dataset. If you later switch to a previously used backend, configure a fresh database there.
 
 New databases omit the retired shared-storage archive tables. Older databases keep any existing archive tables until an administrator runs a confirmed reset. On MySQL or MariaDB, the reset needs `DROP` privileges on those retired tables if they are present.
 
@@ -374,6 +398,8 @@ New databases omit the retired shared-storage archive tables. Older databases ke
 /nexus leaderboard lifetime
 /nexus cull [on|off|status]
 /nexus sound [on|off|status]
+/nexus recover
+/nexus recover <material>
 /nexusadmin reload
 /nexusadmin inspect <player|uuid> [<group> <server|player>]
 /nexusadmin set <player|uuid> <material> <amount> [<group> <server|player>] [confirm]
@@ -391,6 +417,8 @@ New databases omit the retired shared-storage archive tables. Older databases ke
 /nexusadmin world-group clearworld <world>
 /nexusadmin world-group allow <group> <feature> <true|false>
 ```
+
+Use `/nexus recover` to list hidden stock in your current world group and tracking mode. Use `/nexus recover <material>` to withdraw as much of that stock as your inventory can hold. Both commands require `blocknexus.use` and a world group that allows Nexus use.
 
 Admin GUI:
 
@@ -439,6 +467,7 @@ Primary permission nodes:
 | `blocknexus.use` | `true` | Allows opening and using the Nexus. |
 | `blocknexus.place` | `true` | Allows placement mode. |
 | `blocknexus.autodeposit` | `true` | Allows pickup auto-deposit. |
+| `blocknexus.void-filter` | `true` | Allows editing and using the Void Filter in permitted world groups. |
 | `blocknexus.enderchest` | `true` | Allows opening your Ender Chest from the personal Nexus after crafting one in a world that shares the unlock. |
 | `blocknexus.upgrade` | `true` | Master permission for upgrades. |
 | `blocknexus.upgrade.diamond` | `true` | Allows the configured crafting upgrade. |
@@ -454,9 +483,9 @@ Primary permission nodes:
 | `blocknexus.admin.world-groups` | `op` | Allows managing world groups and feature flags. |
 | `blocknexus.admin.bins` | `op` | Allows changing unlocked Node counts. |
 | `blocknexus.admin.merge` | `op` | Allows cloning server-mode ledgers into player mode. |
-| `blocknexus.reload` | `op` | Allows reloading Block Nexus. |
+| `blocknexus.reload` | `op` | Compatibility alias for `blocknexus.admin.reload`. |
 
-World-group `allow` settings can still disable a feature after the permission check passes.
+See [Perms.txt](Perms.txt) for inherited permissions. World-group `allow` settings can still disable a feature after the permission check passes.
 
 
 ## Development Notes
@@ -479,7 +508,7 @@ Follow the [Java and Bedrock navigation matrix](docs/nexus-navigation-matrix.md)
 
 ## License
 
-All rights are reserved except for the limited permissions in the project license. You may use this plugin on public, private, or commercial servers, and you may include exact unmodified official releases in modpacks or similar collections with proper credit to the original author.
+Block Nexus is governed by the repository's all-rights-reserved [LICENSE](../LICENSE), which retains the title `Tome of Echoes All Rights Reserved License`. You may use this plugin on public, private, or commercial servers, and you may include exact unmodified official releases in modpacks or similar collections with credit to Shraeder and the original notices intact.
 
-Redistributing the plugin as a standalone download, along with forks, rebrands, modified versions, and derivative redistributions, requires written permission from the original author. For authoritative terms, refer to the [LICENSE](../LICENSE) file in the repository root.
+Modifying the plugin, creating forks or rebrands, or redistributing it as a standalone download requires written permission from the copyright holder.
 

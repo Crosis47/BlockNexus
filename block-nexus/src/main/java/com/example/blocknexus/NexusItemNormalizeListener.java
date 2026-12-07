@@ -110,7 +110,7 @@ public class NexusItemNormalizeListener implements Listener {
         if (changed) item.setItemMeta(meta);
         if (NexusItem.getSlots(item) != slots) changed |= NexusItem.setSlots(item, slots);
 
-        changed |= NexusItem.applyDisplayMode(item, false);
+        changed |= NexusItem.applyDisplayMode(item);
         changed |= NexusItem.setGlint(item, false);
         changed |= BedrockNexusAppearance.clearAttunement(item);
         return changed;

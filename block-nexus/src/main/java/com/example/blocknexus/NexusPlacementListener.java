@@ -30,6 +30,10 @@ import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryCreativeEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerAnimationEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
+import org.bukkit.event.player.PlayerPortalEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerEvent;
 import org.bukkit.event.player.PlayerInteractAtEntityEvent;
@@ -43,24 +47,31 @@ import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class NexusPlacementListener implements Listener {
     private static final int OFFHAND_SLOT = 40;
     private static final int NO_MOVE = -1;
     private static final int CURSOR = -2;
     private static final long BEDROCK_SWING_GRACE_TICKS = 2L;
+    private static final long ACTIVE_AUDIT_TICKS = 5L;
     private static final NamespacedKey STORED_NEXUS = NamespacedKey.fromString("blocknexus:placement_nexus");
     private static final NamespacedKey PLACEMENT_PREVIEW = NamespacedKey.fromString("blocknexus:placement_preview");
+    private static final NamespacedKey CUSTODY_TOKEN = NamespacedKey.fromString("blocknexus:placement_custody");
     private static final NamespacedKey DEATH_DROP = NamespacedKey.fromString("blocknexus:placement_death_drop");
     private final NexusPlugin plugin;
     private final Map<UUID, HeldNexus> equipped = new HashMap<>();
+    private final Set<UUID> dirtyProjections = ConcurrentHashMap.newKeySet();
     private final Map<UUID, PlacementDrop> pendingDrops = new HashMap<>();
+    private final Map<BlockPlaceEvent, BlockUse> pendingBlocks = new HashMap<>();
     private final Map<String, DeathDrop> pendingDeathDrops = new HashMap<>();
     private long placementTick;
 
@@ -68,8 +79,9 @@ public final class NexusPlacementListener implements Listener {
 
     private record DeathDrop(PlayerDeathEvent event, ItemStack offered) {}
 
-    private record PlacementDrop(Player player, HeldNexus held, NexusModeManager.PlacementState state,
-                                 NetworkedBins.Bin bin) {}
+    private record PlacementDrop(Player player, HeldNexus held, Material material, DurableTransfers.Observation use) {}
+
+    private record BlockUse(HeldNexus held, NexusModeManager.PlacementState state, DurableTransfers.Observation use) {}
 
     private static final class HeldNexus {
         // Keep the last inventory slot as a return point while the projection is on the cursor.
@@ -77,12 +89,15 @@ public final class NexusPlacementListener implements Listener {
         private boolean onCursor;
         private final ItemStack book;
         private final boolean bedrock;
+        private final String custodyToken = UUID.randomUUID().toString();
         private NexusModeManager.PlacementState displayed;
         private int displayedBalance;
-        private boolean displayedUnlimited;
+        private long nextAudit;
+        private boolean balanceReadFailed;
         private ItemStack template;
         private int amount;
         private DurableTransfers.Observation itemUse;
+        private boolean delivering;
         private long lastUseTick = -BEDROCK_SWING_GRACE_TICKS - 1;
         private boolean pendingBedrockSwing;
         private PlayerDeathEvent death;
@@ -128,17 +143,26 @@ public final class NexusPlacementListener implements Listener {
         registerPaperPickGuard();
         plugin.getServer().getScheduler().runTaskTimer(plugin, () -> {
             placementTick++;
-            // A later drop listener can cancel before the item reaches the spawn event.
-            pendingDrops.clear();
+            finishUnspawnedDrops();
             for (DeathDrop drop : pendingDeathDrops.values()) {
                 finishUnspawnedDeathDrop(drop);
             }
             pendingDeathDrops.clear();
-            for (Player player : plugin.getServer().getOnlinePlayers()) {
-                NexusItem.migrateLegacyHeldItems(player);
-                if (plugin.getNexusModeManager().isPlacementModeEnabled(player.getUniqueId())) refresh(player, false);
+            for (UUID id : List.copyOf(equipped.keySet())) {
+                Player player = plugin.getServer().getPlayer(id);
+                if (player != null) refresh(player, false, dirtyProjections.remove(id));
             }
+            plugin.flushProjectionPresentation(placementTick);
         }, 1L, 1L);
+    }
+
+    void requestRefresh(UUID playerId) {
+        if (plugin.getNexusModeManager().isPlacementModeEnabled(playerId)) dirtyProjections.add(playerId);
+    }
+
+    void dirtyBalance(UUID playerId, String material) {
+        Material selected = plugin.getNexusModeManager().getPlacementMaterial(playerId);
+        if (selected != null && selected.name().equals(material)) dirtyProjections.add(playerId);
     }
 
     private void registerPaperAttackGuard() {
@@ -178,10 +202,21 @@ public final class NexusPlacementListener implements Listener {
     }
 
     void refresh(Player player, boolean equipFromInventory) {
+        dirtyProjections.remove(player.getUniqueId());
+        refresh(player, equipFromInventory, true);
+    }
+
+    private void refresh(Player player, boolean equipFromInventory, boolean dirty) {
         UUID id = player.getUniqueId();
         PlayerInventory inventory = player.getInventory();
         HeldNexus held = equipped.get(id);
+        boolean presentationUnchanged = false;
         if (held != null) {
+            if (held.delivering) {
+                if (dirty) dirtyProjections.add(id);
+                return;
+            }
+            boolean observed = held.itemUse != null;
             if (!held.onCursor) {
                 reconcileUse(player, held);
                 returnSurplus(player, held);
@@ -191,13 +226,36 @@ public final class NexusPlacementListener implements Listener {
                 plugin.disablePlacementMode(player);
                 return;
             }
+            presentationUnchanged = !dirty && !observed && !empty(current) && current.getAmount() == 1
+                && placementTick < held.nextAudit;
         }
 
-        var state = plugin.getValidatedPlacementState(player);
-        if (state == null) return;
-        int balance = plugin.getPlacementStoredAmount(player, state);
-        if (!canUse(player, state, balance)) {
-            plugin.disablePlacementMode(player, balance == 0 ? state.material() : null);
+        NexusModeManager.PlacementState state;
+        int balance;
+        try {
+            state = plugin.getValidatedPlacementState(player);
+            // Permissions and node bindings can change without a balance notification.
+            if (state != null && presentationUnchanged && state.equals(held.displayed)) return;
+            balance = state == null || state.gameMode() == GameMode.CREATIVE ? 0 : plugin.getPlacementStoredAmount(player, state);
+        } catch (RuntimeException failure) {
+            if (held == null || !held.balanceReadFailed) {
+                plugin.getLogger().warning("Could not resolve the placement balance for " + id + ": "
+                    + failure.getClass().getSimpleName());
+            }
+            if (held != null) {
+                held.nextAudit = placementTick + ACTIVE_AUDIT_TICKS;
+                held.balanceReadFailed = true;
+            } else {
+                plugin.disablePlacementMode(player);
+            }
+            return;
+        }
+        if (state == null) {
+            if (plugin.getNexusModeManager().isPlacementModeEnabled(id)) plugin.disablePlacementMode(player);
+            return;
+        }
+        if (balance <= 0 && state.gameMode() != GameMode.CREATIVE) {
+            plugin.disablePlacementMode(player, state.material());
             return;
         }
 
@@ -217,7 +275,10 @@ public final class NexusPlacementListener implements Listener {
             held = new HeldNexus(slot, inventory.getItem(slot).clone(), BedrockPlayerDetector.isBedrockPlayer(player));
             equipped.put(id, held);
         }
+        held.nextAudit = placementTick + ACTIVE_AUDIT_TICKS;
+        held.balanceReadFailed = false;
         showBlock(player, held, state, balance);
+        plugin.updatePlacementBar(player, state, balance, placementTick);
     }
 
     private int findNexusSlot(PlayerInventory inventory, boolean equipFromInventory) {
@@ -241,15 +302,19 @@ public final class NexusPlacementListener implements Listener {
     }
 
     private void showBlock(Player player, HeldNexus held, NexusModeManager.PlacementState state, int balance) {
-        boolean unlimited = player.getGameMode() == GameMode.CREATIVE;
-        if (!state.equals(held.displayed) || (held.bedrock &&
-            (unlimited != held.displayedUnlimited || (!unlimited && balance != held.displayedBalance)))) {
-            held.template = placementBlock(state, balance, held.bedrock, unlimited);
+        boolean unlimited = state.gameMode() == GameMode.CREATIVE;
+        if (!state.equals(held.displayed)) {
+            held.template = placementBlock(state, balance, held.bedrock, unlimited, held.custodyToken);
             held.displayed = state;
-            held.displayedBalance = balance;
-            held.displayedUnlimited = unlimited;
+            // The parked Nexus is durable before a new projection replaces it.
             saveBook(player, held);
+        } else if (held.bedrock && !unlimited && balance != held.displayedBalance) {
+            var meta = held.template.getItemMeta();
+            NexusItem.applyPlacementAppearance(meta, state.material(), balance, true, false);
+            meta.setItemModel(null);
+            held.template.setItemMeta(meta);
         }
+        held.displayedBalance = balance;
         var inventory = player.getInventory();
         ItemStack current = held.onCursor ? player.getItemOnCursor() : inventory.getItem(held.slot);
         if (!held.matches(current) || current.getAmount() != 1) {
@@ -260,28 +325,41 @@ public final class NexusPlacementListener implements Listener {
     }
 
     private static ItemStack placementBlock(NexusModeManager.PlacementState state, int balance, boolean bedrock,
-                                            boolean unlimited) {
+                                            boolean unlimited, String custodyToken) {
         ItemStack block = new ItemStack(state.material());
         var meta = block.getItemMeta();
         // The Java item stays identical across placements. Its live balance is shown in the action bar.
-        NexusItem.applyPlacementAppearance(meta, state.material(), balance, false, bedrock, unlimited);
+        NexusItem.applyPlacementAppearance(meta, state.material(), balance, bedrock, unlimited);
         meta.setItemModel(null);
         meta.setEnchantmentGlintOverride(true);
         meta.setMaxStackSize(1);
         meta.getPersistentDataContainer().set(PLACEMENT_PREVIEW, PersistentDataType.BYTE, (byte) 1);
+        meta.getPersistentDataContainer().set(CUSTODY_TOKEN, PersistentDataType.STRING, custodyToken);
         block.setItemMeta(meta);
         return block;
     }
 
-    private boolean canUse(Player player, NexusModeManager.PlacementState state, int balance) {
-        if (state == null || (balance <= 0 && player.getGameMode() != GameMode.CREATIVE) || !isPlacementMaterial(state.material())
-            || !plugin.isWorldGroupPlacementAllowed(player)) return false;
-        return player.hasPermission("blocknexus.place");
+    boolean hasPendingDelivery(Player player) {
+        HeldNexus held = equipped.get(player.getUniqueId());
+        return held != null && held.delivering;
+    }
+
+    boolean hasPendingUse(Player player) {
+        HeldNexus held = equipped.get(player.getUniqueId());
+        return held != null && (held.delivering || held.itemUse != null
+            || (!held.onCursor && held.amount > 0 && empty(player.getInventory().getItem(held.slot))));
     }
 
     void restore(Player player) {
         HeldNexus held = equipped.get(player.getUniqueId());
         if (held == null || held.death != null) return;
+        if (held.delivering) {
+            if (plugin.isEnabled()) plugin.getServer().getScheduler().runTask(plugin, () -> {
+                if (equipped.get(player.getUniqueId()) == held
+                    && !plugin.getNexusModeManager().isPlacementModeEnabled(player.getUniqueId())) restore(player);
+            });
+            return;
+        }
         transferCustody(player, releaseProjection(player, held), null, null);
     }
 
@@ -293,6 +371,7 @@ public final class NexusPlacementListener implements Listener {
             returnSurplus(player, held);
         }
         equipped.remove(player.getUniqueId());
+        dirtyProjections.remove(player.getUniqueId());
         return new SavedNexus(held.slot, held.template, held.book);
     }
 
@@ -342,15 +421,23 @@ public final class NexusPlacementListener implements Listener {
         int original = saved.slot();
         ItemStack projection = saved.projection();
         ItemStack originalItem = isPlacementSlot(original) ? inventory.getItem(original) : null;
-        if (isPlacementPreview(originalItem) && (projection == null || projection.isSimilar(originalItem))) return original;
+        if (isPlacementPreview(originalItem) && (projection == null || matchesSavedProjection(projection, originalItem))) return original;
 
-        if (projection != null && !projection.isSimilar(player.getItemOnCursor())) {
+        if (projection != null && !matchesSavedProjection(projection, player.getItemOnCursor())) {
             for (int slot = 0; slot < inventory.getSize(); slot++) {
                 if (isPlacementSlot(slot) && isPlacementPreview(inventory.getItem(slot))
-                    && projection.isSimilar(inventory.getItem(slot))) return slot;
+                    && matchesSavedProjection(projection, inventory.getItem(slot))) return slot;
             }
         }
         return isPlacementSlot(original) && (empty(originalItem) || isPlacementPreview(originalItem)) ? original : -1;
+    }
+
+    private static boolean matchesSavedProjection(ItemStack saved, ItemStack current) {
+        if (!isPlacementPreview(current)) return false;
+        ItemMeta meta = saved.getItemMeta();
+        String token = meta == null ? null : meta.getPersistentDataContainer().get(CUSTODY_TOKEN, PersistentDataType.STRING);
+        if (token == null) return saved.isSimilar(current);
+        return token.equals(current.getItemMeta().getPersistentDataContainer().get(CUSTODY_TOKEN, PersistentDataType.STRING));
     }
 
     private static int findDeathOffer(List<ItemStack> drops, ItemStack offered) {
@@ -457,9 +544,11 @@ public final class NexusPlacementListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent event) {
-        if (plugin.getNexusModeManager().isPlacementModeEnabled(event.getPlayer().getUniqueId())) {
-            plugin.disablePlacementMode(event.getPlayer());
-        }
+        Player player = event.getPlayer();
+        if (hasArmedPlacement(player)) plugin.disablePlacementMode(player);
+        else restore(player);
+        dirtyProjections.remove(player.getUniqueId());
+        plugin.forgetActionBars(player.getUniqueId());
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -502,6 +591,38 @@ public final class NexusPlacementListener implements Listener {
         drops.removeIf(NexusPlacementListener::isPlacementPreview);
         transferCustody(player, releaseProjection(player, held), event, held.deathOffer);
         plugin.disablePlacementMode(player);
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
+    public void beforeTeleport(PlayerTeleportEvent event) {
+        Player player = event.getPlayer();
+        if (event.getTo() != null && !event.getFrom().getWorld().equals(event.getTo().getWorld())
+            && hasArmedPlacement(player) && !hasPendingDelivery(player)) {
+            // Return the real Nexus before world-inventory plugins save the departing inventory.
+            plugin.disablePlacementMode(player);
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
+    public void beforePortal(PlayerPortalEvent event) {
+        beforeTeleport(event);
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.LOWEST)
+    public void beforeGameModeChange(PlayerGameModeChangeEvent event) {
+        Player player = event.getPlayer();
+        HeldNexus held = equipped.get(player.getUniqueId());
+        if (held != null && !held.delivering) reconcileUse(player, held);
+        if (hasArmedPlacement(player)) refreshSoon(player);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void afterWorldChange(PlayerChangedWorldEvent event) {
+        if (hasArmedPlacement(event.getPlayer())) refreshSoon(event.getPlayer());
+    }
+
+    private boolean hasArmedPlacement(Player player) {
+        return plugin.getNexusModeManager().isPlacementModeEnabled(player.getUniqueId());
     }
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
@@ -602,16 +723,13 @@ public final class NexusPlacementListener implements Listener {
 
     private boolean observeUse(Player player, HeldNexus held, String context) {
         held.lastUseTick = placementTick;
-        if (held.displayed != null) {
-            plugin.settleBinUse(player, held.displayed.material());
-        }
+        if (held.delivering) return false;
         reconcileUse(player, held);
         var state = plugin.getValidatedPlacementState(player);
-        if (!held.displayed.equals(state) || !canUse(player, state, plugin.getPlacementStoredAmount(player, state))) return false;
-        if (player.getGameMode() == GameMode.CREATIVE) return true;
-        var storage = plugin.getStorageManager();
-        var bin = storage.networkBin(player.getUniqueId(), state.material().name());
-        held.itemUse = storage.reservePlacementUse(player.getUniqueId(), bin, context);
+        if (!held.displayed.equals(state)) return false;
+        if (state.gameMode() == GameMode.CREATIVE) return true;
+        plugin.settleBinUse(player, state.ledger().bin());
+        held.itemUse = plugin.getStorageManager().reservePlacementUse(player.getUniqueId(), state.ledger(), context);
         return held.itemUse != null;
     }
 
@@ -637,37 +755,50 @@ public final class NexusPlacementListener implements Listener {
     public void authorize(BlockPlaceEvent event) {
         Player player = event.getPlayer();
         HeldNexus held = heldIn(player, event.getHand(), event.getItemInHand());
-        if (held == null) return;
-        var state = plugin.getValidatedPlacementState(player);
-        if (!event.canBuild() || !held.displayed.equals(state) || !canUse(player, state, plugin.getPlacementStoredAmount(player, state))) {
-            event.setCancelled(true);
+        if (held == null) {
+            if (isPlacementPreview(event.getItemInHand())) event.setCancelled(true);
+            return;
         }
-    }
-
-    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
-    public void debit(BlockPlaceEvent event) {
-        Player player = event.getPlayer();
-        HeldNexus held = heldIn(player, event.getHand(), event.getItemInHand());
-        if (held == null || !event.canBuild()) return;
-        held.lastUseTick = placementTick;
-        if (player.getGameMode() == GameMode.CREATIVE) return;
-
+        var state = plugin.getValidatedPlacementState(player);
         var block = event.getBlockPlaced();
-        if (held.itemUse != null) {
-            finishObservedUse(held, true);
-        } else {
-            var bin = plugin.getStorageManager().networkBin(player.getUniqueId(), held.displayed.material().name());
-            var transfer = plugin.getStorageManager().transfer(player.getUniqueId(), bin, -1, -1,
-                "placement " + block.getWorld().getName() + " " + block.getX() + "," + block.getY() + "," + block.getZ(),
-                accepted -> accepted);
-            if (transfer.accepted() != 1) {
+        if (held.delivering || !event.canBuild() || !held.displayed.equals(state)
+            || !state.worldId().equals(block.getWorld().getUID())) {
+            event.setCancelled(true);
+            return;
+        }
+        var use = held.itemUse;
+        if (use == null && state.gameMode() != GameMode.CREATIVE) {
+            plugin.settleBinUse(player, state.ledger().bin());
+            String context = "placement " + block.getWorld().getName() + " "
+                + block.getX() + "," + block.getY() + "," + block.getZ();
+            use = plugin.getStorageManager().reservePlacementUse(player.getUniqueId(), state.ledger(), context);
+            if (use == null) {
                 event.setCancelled(true);
-                refreshSoon(player);
                 return;
             }
         }
+        held.itemUse = null;
+        held.delivering = true;
+        pendingBlocks.put(event, new BlockUse(held, state, use));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void debit(BlockPlaceEvent event) {
+        BlockUse accepted = pendingBlocks.remove(event);
+        if (accepted == null) return;
+
+        Player player = event.getPlayer();
+        HeldNexus held = accepted.held();
+        boolean used = !event.isCancelled() && event.canBuild();
+        if (accepted.use() != null) plugin.getStorageManager().settlePlacementUse(accepted.use(), used);
+        held.delivering = false;
+        held.lastUseTick = placementTick;
+        if (!used || accepted.use() == null) return;
+
         held.amount--;
-        if (plugin.getPlacementStoredAmount(player, held.displayed) > 0) {
+        var state = accepted.state();
+        if (equipped.get(player.getUniqueId()) == held && state.equals(plugin.getValidatedPlacementState(player))
+            && plugin.getPlacementStoredAmount(player, state) > 0) {
             var inventory = player.getInventory();
             ItemStack current = inventory.getItem(held.slot);
             if (empty(current) || held.matches(current)) {
@@ -676,7 +807,6 @@ public final class NexusPlacementListener implements Listener {
                 held.amount = 1;
             }
         }
-        // Refresh the inventory after vanilla finishes consuming the placed item.
         refreshSoon(player);
     }
 
@@ -695,11 +825,9 @@ public final class NexusPlacementListener implements Listener {
         if (reservation != null) plugin.getStorageManager().settlePlacementUse(reservation, used);
     }
 
-    void settleBinUse(Player player, Material material) {
+    void settleBinUse(Player player, NetworkedBins.Bin bin) {
         HeldNexus held = equipped.get(player.getUniqueId());
-        if (held != null && held.displayed != null && held.displayed.material() == material) {
-            reconcileUse(player, held);
-        }
+        if (held != null && held.itemUse != null && held.itemUse.plan().bin().equals(bin)) reconcileUse(player, held);
     }
 
     private void returnSurplus(Player player, HeldNexus held) {
@@ -724,13 +852,7 @@ public final class NexusPlacementListener implements Listener {
     }
 
     private void refreshSoon(Player player) {
-        plugin.getServer().getScheduler().runTask(plugin, () -> {
-            if (!player.isOnline() || !plugin.getNexusModeManager().isPlacementModeEnabled(player.getUniqueId())) return;
-            refresh(player, false);
-            if (!plugin.getNexusModeManager().isPlacementModeEnabled(player.getUniqueId())) return;
-            if (plugin.isHoldingNexus(player)) plugin.showPlacementActionBar(player);
-            else plugin.clearActionBar(player);
-        });
+        requestRefresh(player.getUniqueId());
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -820,7 +942,7 @@ public final class NexusPlacementListener implements Listener {
     }
 
     private void trackMove(Player player, HeldNexus held, int destination) {
-        if (destination == NO_MOVE) return;
+        if (destination == NO_MOVE || held.delivering) return;
         if (!held.onCursor) reconcileUse(player, held);
         held.onCursor = destination == CURSOR;
         if (!held.onCursor) held.slot = destination;
@@ -868,25 +990,34 @@ public final class NexusPlacementListener implements Listener {
 
         Player player = event.getPlayer();
         HeldNexus held = heldIn(player, EquipmentSlot.HAND, item);
-        var state = plugin.getNexusModeManager().getPlacementState(player.getUniqueId());
-        if (held == null || item.getAmount() != 1 || !held.displayed.equals(state)
+        var state = plugin.getValidatedPlacementState(player);
+        if (held == null || held.delivering || item.getAmount() != 1 || !held.displayed.equals(state)
             || !empty(player.getInventory().getItem(held.slot))) {
             event.setCancelled(true);
             return;
         }
 
-        // Vanilla temporarily removes the dropped preview from the hand before this event.
+        // The drop proves the previous preview was still present before vanilla removed it.
         finishObservedUse(held, false);
-        plugin.settleBinUse(player, state.material());
-        int balance = plugin.getPlacementStoredAmount(player, state);
-        if (balance == 0 || !canUse(player, state, balance) || !plugin.isPlacementNodeTracked(player, state.material())) {
+        plugin.settleBinUse(player, state.ledger().bin());
+        var id = event.getItemDrop().getUniqueId();
+        var use = plugin.getStorageManager().reservePlacementUse(player.getUniqueId(), state.ledger(), "placement drop " + id);
+        if (use == null) {
             event.setCancelled(true);
             return;
         }
 
-        // Keep the preview intact until the drop is final so a cancelled drop can restore it.
-        var bin = plugin.getStorageManager().networkBin(player.getUniqueId(), state.material().name());
-        pendingDrops.put(event.getItemDrop().getUniqueId(), new PlacementDrop(player, held, state, bin));
+        held.delivering = true;
+        pendingDrops.put(id, new PlacementDrop(player, held, state.material(), use));
+    }
+
+    void finishUnspawnedDrops() {
+        // A later PlayerDropItemEvent listener can cancel before the spawn event fires.
+        for (PlacementDrop drop : pendingDrops.values()) {
+            plugin.getStorageManager().settlePlacementUse(drop.use(), false);
+            drop.held().delivering = false;
+        }
+        pendingDrops.clear();
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -903,18 +1034,13 @@ public final class NexusPlacementListener implements Listener {
         PlacementDrop drop = pendingDrops.remove(entity.getUniqueId());
         if (drop == null) return;
 
-        Player player = drop.player();
         HeldNexus held = drop.held();
         held.amount = 0;
-        if (!event.isCancelled()) {
-            var transfer = plugin.getStorageManager().transfer(player.getUniqueId(), drop.bin(), -1, -1,
-                "placement drop " + entity.getUniqueId(), accepted -> {
-                    entity.setItemStack(new ItemStack(drop.state().material(), accepted));
-                    return accepted;
-                });
-            if (transfer.accepted() != 1) event.setCancelled(true);
-        }
-        refreshSoon(player);
+        boolean spawned = !event.isCancelled();
+        if (spawned) entity.setItemStack(new ItemStack(drop.material()));
+        plugin.getStorageManager().settlePlacementUse(drop.use(), spawned);
+        held.delivering = false;
+        refreshSoon(drop.player());
     }
 
     private void confirmDeathDrop(ItemSpawnEvent event, ItemStack item, String token) {

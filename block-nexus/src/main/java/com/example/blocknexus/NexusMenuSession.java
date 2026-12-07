@@ -9,15 +9,18 @@ import org.bukkit.inventory.InventoryView;
 
 import java.util.UUID;
 
-record NexusMenuSession(UUID viewer, String worldGroup, NexusTrackingManager.TrackingMode trackingMode) {
+record NexusMenuSession(UUID viewer, String worldGroup, NexusTrackingManager.TrackingMode trackingMode, long revision) {
     static NexusMenuSession open(NexusPlugin plugin, Player viewer) {
         return new NexusMenuSession(viewer.getUniqueId(), plugin.getWorldGroupName(viewer),
-            NexusTrackingManager.resolveTrackingMode(plugin));
+            NexusTrackingManager.resolveTrackingMode(plugin), plugin.menuRevision());
     }
 
     boolean isCurrent(NexusPlugin plugin, Player player, InventoryView view, Inventory inventory) {
-        return viewer.equals(player.getUniqueId()) && player.getOpenInventory() == view
-            && view.getTopInventory() == inventory && worldGroup.equals(plugin.getWorldGroupName(player));
+        return player.getOpenInventory() == view && view.getTopInventory() == inventory && matchesViewer(plugin, player);
+    }
+
+    boolean matchesViewer(NexusPlugin plugin, Player player) {
+        return viewer.equals(player.getUniqueId()) && worldGroup.equals(plugin.getWorldGroupName(player));
     }
 
     static boolean isTopSlot(InventoryView view, int rawSlot) {
@@ -29,6 +32,10 @@ record NexusMenuSession(UUID viewer, String worldGroup, NexusTrackingManager.Tra
             || event.isShiftClick() || event.getClick() == ClickType.DOUBLE_CLICK
             || event.getAction() == InventoryAction.COLLECT_TO_CURSOR
             || event.getAction() == InventoryAction.MOVE_TO_OTHER_INVENTORY;
+    }
+
+    static boolean isShiftTap(ClickType click) {
+        return click == ClickType.SHIFT_LEFT || click == ClickType.SHIFT_RIGHT;
     }
 
     static boolean isTap(ClickType click) {

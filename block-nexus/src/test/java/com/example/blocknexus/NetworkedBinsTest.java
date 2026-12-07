@@ -1,5 +1,6 @@
 package com.example.blocknexus;
 
+import com.example.blocknexus.NexusTrackingManager.TrackingMode;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.AfterEach;
@@ -109,6 +110,53 @@ class NetworkedBinsTest {
             assertEquals(0, scalar(connection, "SELECT COUNT(*) FROM nexus_network_members WHERE active=1"));
             assertEquals(3, scalar(connection, "SELECT COUNT(*) FROM nexus_overdraft_notices"));
         }
+    }
+
+    @Test
+    void scopedMembershipAndStockFollowWritesDepartureAndRejoin() throws Exception {
+        var bins = storage.networkedBins();
+        UUID owner = UUID.randomUUID();
+        UUID peer = UUID.randomUUID();
+        var dirt = new NetworkedBins.Bin(STONE.worldGroup(), TrackingMode.PLAYER, "DIRT");
+        var quarry = new NetworkedBins.Bin("quarry", TrackingMode.PLAYER, "STONE");
+        var server = new NetworkedBins.Bin(STONE.worldGroup(), TrackingMode.SERVER, "STONE");
+        for (var bin : List.of(STONE, dirt, quarry, server)) {
+            storage.setAmount(bin.mode(), bin.worldGroup(), owner, bin.material(), 24);
+            storage.setAmount(bin.mode(), bin.worldGroup(), peer, bin.material(), 12);
+            assertTrue(bins.invite(peer, owner, bin));
+            assertEquals(COMMITTED, StorageTestFixture.accept(bins, owner, bin).status());
+        }
+        assertEquals(Set.of("DIRT", "STONE"), bins.materials(owner, STONE));
+        assertEquals(Set.of("STONE"), bins.materials(owner, quarry));
+        assertEquals(Set.of("STONE"), bins.materials(owner, server));
+
+        storage.setAmount(STONE.mode(), STONE.worldGroup(), owner, "STONE", 0);
+        assertEquals(Map.of("DIRT", 24), storage.scopedBalances(STONE.mode(), STONE.worldGroup(), owner));
+        storage.setAmount(STONE.mode(), STONE.worldGroup(), peer, "STONE", 20);
+        assertEquals(20, bins.total(owner, STONE));
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::isPrimaryThread).thenReturn(true);
+            var transfer = storage.transfer(owner, STONE, -8, -1, "scoped stock check", amount -> amount);
+            assertEquals(8, transfer.accepted());
+            transfer.committed().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        assertEquals(Map.of("DIRT", 24, "STONE", -8), storage.scopedBalances(STONE.mode(), STONE.worldGroup(), owner));
+        assertEquals(Map.of("DIRT", 24), storage.getAllNonZeroAmounts(STONE.mode(), STONE.worldGroup(), owner));
+        assertEquals(12, bins.total(owner, STONE));
+
+        assertEquals(8, leave(bins, owner, STONE).shortfall());
+        assertEquals(Set.of("DIRT"), bins.materials(owner, STONE));
+        assertFalse(bins.linked(peer, STONE));
+        assertEquals(12, bins.total(peer, STONE));
+        assertEquals(36, bins.total(owner, quarry));
+        assertEquals(36, bins.total(owner, server));
+
+        assertTrue(bins.invite(peer, owner, STONE));
+        assertEquals(COMMITTED, StorageTestFixture.accept(bins, owner, STONE).status());
+        assertEquals(Set.of("DIRT", "STONE"), bins.materials(owner, STONE));
+        var reloaded = new NetworkedBins(storage, database);
+        assertEquals(Set.of("DIRT", "STONE"), reloaded.materials(owner, STONE));
+        assertEquals(12, reloaded.total(owner, STONE));
     }
 
     @Test
@@ -408,6 +456,7 @@ class NetworkedBinsTest {
         storage.databaseWriter().submit(() -> {}).get(5, TimeUnit.SECONDS);
         assertTrue(bins.invite(lender, borrower, STONE));
         var invite = bins.invitations(borrower).getFirst();
+        retireWriterConnection();
         doThrow(new SQLException("injected unavailable connection")).doCallRealMethod().when(database).openConnection();
         assertEquals(UNAVAILABLE, finish(bins.accept(borrower, invite, null, () -> true, () -> true,
             () -> EMPTY_NODE, main)).status());
@@ -442,6 +491,7 @@ class NetworkedBinsTest {
 
     private NetworkedBins.Result verifyCommitRetry(
             Supplier<CompletableFuture<NetworkedBins.Result>> submit) throws Exception {
+        retireWriterConnection();
         var real = database.openConnection();
         var uncertain = mock(Connection.class, delegatesTo(real));
         var committed = new CompletableFuture<Thread>();
@@ -464,6 +514,11 @@ class NetworkedBinsTest {
         takeMainTask().run();
         assertEquals(COMMITTED, completion.get(5, TimeUnit.SECONDS).status());
         return completion.get();
+    }
+
+    private void retireWriterConnection() throws Exception {
+        var writer = storage.databaseWriter();
+        writer.submit(writer::closeConnection).get(5, TimeUnit.SECONDS);
     }
 
     private long count(String from) throws SQLException {

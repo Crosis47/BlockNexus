@@ -17,17 +17,13 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.UUID;
 
 public final class NexusItem {
     public static final Material MATERIAL = Material.RECOVERY_COMPASS;
     static final Material LEGACY_MATERIAL = Material.KNOWLEDGE_BOOK;
-    public static final Material ARCHIVE_MATERIAL = Material.BOOK;
     private static final NamespacedKey NEXUS_MODEL = NamespacedKey.fromString("blocknexus:nexus");
     // Current display strings (player-facing)
     public static final String DISPLAY_NAME = "\u00A7r\u00A75Block Nexus";
-    public static final String ARCHIVE_DISPLAY_NAME = "\u00A7r\u00A75Block Nexus \u00A77[Archive]";
-    public static final String ARCHIVE_LORE = "\u00A7dArchived";
 
     private static final List<String> CURRENT_LORE = List.of(
         "\u00A78\u00A7oA mountain sleeps behind its seams.",
@@ -58,14 +54,10 @@ public final class NexusItem {
     }
 
     public static ItemStack create() {
-        return create(false);
-    }
-
-    public static ItemStack create(boolean archiveMode) {
-        ItemStack item = new ItemStack(getDisplayMaterial(archiveMode));
+        ItemStack item = new ItemStack(MATERIAL);
         ItemMeta meta = item.getItemMeta();
         if (meta != null) {
-            applyCurrentAppearance(meta, archiveMode);
+            applyCurrentAppearance(meta);
 
             // Mark the item with an unforgeable PDC tag so players can't spoof it via anvil renames.
             tryTagNexus(meta);
@@ -77,17 +69,11 @@ public final class NexusItem {
             NexusPlugin plugin = NexusPlugin.getInstance();
             tryTagSlots(meta, plugin == null ? 1 : plugin.nodeCapacity().base());
 
-            // Bundles add extra vanilla tooltip lines (e.g., "Can hold a mixed stack of items", "Empty").
-            // This flag hides those extra item-specific lines while keeping our custom name/lore.
             applyHideAdditionalTooltip(meta);
 
             item.setItemMeta(meta);
         }
         return item;
-    }
-
-    public static Material getDisplayMaterial(boolean archiveMode) {
-        return archiveMode ? ARCHIVE_MATERIAL : MATERIAL;
     }
 
     static boolean isNormalCarrier(Material material) {
@@ -102,22 +88,21 @@ public final class NexusItem {
 
     private static void migrateLegacyHand(PlayerInventory inventory, EquipmentSlot hand) {
         ItemStack item = inventory.getItem(hand);
-        if (item != null && item.getType() == LEGACY_MATERIAL && applyDisplayMode(item, false)) {
+        if (item != null && item.getType() == LEGACY_MATERIAL && applyDisplayMode(item)) {
             inventory.setItem(hand, item);
         }
     }
 
-    public static boolean applyDisplayMode(ItemStack item, boolean archiveMode) {
+    public static boolean applyDisplayMode(ItemStack item) {
         if (item == null || item.getType() == Material.AIR) return false;
         if (!isNexusItem(item)) return false;
 
         boolean changed = false;
-        Material desiredMaterial = getDisplayMaterial(archiveMode);
         ItemMeta meta = item.getItemMeta();
 
-        if (item.getType() != desiredMaterial) {
-            item.setType(desiredMaterial);
-            if (meta != null) meta = Bukkit.getItemFactory().asMetaFor(meta, desiredMaterial);
+        if (item.getType() != MATERIAL) {
+            item.setType(MATERIAL);
+            if (meta != null) meta = Bukkit.getItemFactory().asMetaFor(meta, MATERIAL);
             changed = true;
         }
 
@@ -126,7 +111,7 @@ public final class NexusItem {
         }
         if (meta == null) return changed;
 
-        if (applyCurrentAppearance(meta, archiveMode)) {
+        if (applyCurrentAppearance(meta)) {
             changed = true;
         }
 
@@ -143,75 +128,6 @@ public final class NexusItem {
             item.setItemMeta(meta);
         }
         return changed;
-    }
-
-    public static void refreshPlayerNexusAppearance(UUID playerUuid, boolean archiveMode) {
-        if (playerUuid == null) return;
-        Player player = Bukkit.getPlayer(playerUuid);
-        if (player == null || !player.isOnline()) return;
-
-        boolean changed = false;
-        try {
-            PlayerInventory inventory = player.getInventory();
-            ItemStack main = inventory.getItemInMainHand();
-            if (isNexusItem(main) && applyDisplayMode(main, archiveMode)) {
-                inventory.setItemInMainHand(main);
-                changed = true;
-            }
-
-            ItemStack off = inventory.getItemInOffHand();
-            if (isNexusItem(off) && applyDisplayMode(off, archiveMode)) {
-                inventory.setItemInOffHand(off);
-                changed = true;
-            }
-
-            ItemStack[] contents = inventory.getContents();
-            for (int i = 0; i < contents.length; i++) {
-                ItemStack stack = contents[i];
-                if (!isNexusItem(stack)) continue;
-                if (applyDisplayMode(stack, archiveMode)) {
-                    contents[i] = stack;
-                    changed = true;
-                }
-            }
-            if (changed) {
-                inventory.setContents(contents);
-            }
-        } catch (Throwable ignored) {
-        }
-
-        try {
-            ItemStack[] enderContents = player.getEnderChest().getContents();
-            boolean changedEnder = false;
-            for (int i = 0; i < enderContents.length; i++) {
-                ItemStack stack = enderContents[i];
-                if (!isNexusItem(stack)) continue;
-                if (applyDisplayMode(stack, archiveMode)) {
-                    enderContents[i] = stack;
-                    changedEnder = true;
-                }
-            }
-            if (changedEnder) {
-                player.getEnderChest().setContents(enderContents);
-                changed = true;
-            }
-        } catch (Throwable ignored) {
-        }
-
-        try {
-            NexusPlugin plugin = NexusPlugin.getInstance();
-            if (plugin != null) {
-                plugin.refreshPlacementNexusSnapshotAppearance(playerUuid, archiveMode);
-            }
-        } catch (Throwable ignored) {
-        }
-
-        if (changed) {
-            try {
-                player.updateInventory();
-            } catch (Throwable ignored) {
-            }
-        }
     }
 
     public static boolean setGlint(ItemStack item, boolean enabled) {
@@ -237,51 +153,38 @@ public final class NexusItem {
         return changed && item.setItemMeta(meta);
     }
 
-    public static boolean applyCurrentAppearance(ItemMeta meta, boolean archiveMode) {
+    public static boolean applyCurrentAppearance(ItemMeta meta) {
         if (meta == null) return false;
 
-        boolean changed = applyNameAndModel(meta, archiveMode);
-        if (!archiveMode && (!meta.hasMaxStackSize() || meta.getMaxStackSize() != 1)) {
+        boolean changed = applyNameAndModel(meta);
+        if (!meta.hasMaxStackSize() || meta.getMaxStackSize() != 1) {
             meta.setMaxStackSize(1);
             changed = true;
         }
 
-        List<String> desiredLore = new ArrayList<>(CURRENT_LORE.size() + (archiveMode ? 1 : 0));
-        desiredLore.addAll(CURRENT_LORE);
-        if (archiveMode) {
-            desiredLore.add(ARCHIVE_LORE);
-        }
-
         List<String> lore = meta.getLore();
-        if (lore == null || lore.isEmpty() || !desiredLore.equals(lore)) {
-            meta.setLore(desiredLore);
+        if (!CURRENT_LORE.equals(lore)) {
+            meta.setLore(CURRENT_LORE);
             changed = true;
         }
 
         return changed;
     }
 
-    public static boolean applyPlacementAppearance(ItemMeta meta, Material material, int storedAmount, boolean archiveMode) {
-        return applyPlacementAppearance(meta, material, storedAmount, archiveMode, true, false);
-    }
-
-    static boolean applyPlacementAppearance(ItemMeta meta, Material material, int storedAmount, boolean archiveMode,
+    static boolean applyPlacementAppearance(ItemMeta meta, Material material, int storedAmount,
                                             boolean showStoredAmount, boolean unlimited) {
         if (meta == null) return false;
 
-        boolean changed = applyNameAndModel(meta, archiveMode);
+        boolean changed = applyNameAndModel(meta);
 
-        List<String> desiredLore = new ArrayList<>(CURRENT_LORE.size() + (archiveMode ? 1 : 0) + 2);
+        List<String> desiredLore = new ArrayList<>(CURRENT_LORE.size() + 2);
         desiredLore.add(CURRENT_LORE.get(0));
-        desiredLore.add("\u00A77Selected block: \u00A7f" + prettyName(material));
+        desiredLore.add("\u00A77Selected block: \u00A7f" + NexusGUI.prettyName(material));
         if (showStoredAmount) {
             desiredLore.add(unlimited ? "\u00A7bUnlimited placement (Creative)"
                 : "\u00A77Blocks stored: \u00A7b" + Math.max(0, storedAmount));
         }
         desiredLore.addAll(CURRENT_LORE.subList(1, CURRENT_LORE.size()));
-        if (archiveMode) {
-            desiredLore.add(ARCHIVE_LORE);
-        }
 
         List<String> lore = meta.getLore();
         if (lore == null || !desiredLore.equals(lore)) {
@@ -292,11 +195,10 @@ public final class NexusItem {
         return changed;
     }
 
-    private static boolean applyNameAndModel(ItemMeta meta, boolean archiveMode) {
+    private static boolean applyNameAndModel(ItemMeta meta) {
         boolean changed = false;
-        String displayName = archiveMode ? ARCHIVE_DISPLAY_NAME : DISPLAY_NAME;
-        if (!displayName.equals(meta.getDisplayName())) {
-            meta.setDisplayName(displayName);
+        if (!DISPLAY_NAME.equals(meta.getDisplayName())) {
+            meta.setDisplayName(DISPLAY_NAME);
             changed = true;
         }
         if (!NEXUS_MODEL.equals(meta.getItemModel())) {
@@ -400,35 +302,8 @@ public final class NexusItem {
 
     static boolean syncSlots(ItemStack item, int slots) {
         // Leave historical tags for the join migration to examine.
-        return isNormalNexus(item) && getLegacySlots(item) <= 0 && getSlots(item) != slots
+        return isNexusItem(item) && getLegacySlots(item) <= 0 && getSlots(item) != slots
             && setSlots(item, slots);
-    }
-
-    /** Returns the largest presentation count on the supplied items. */
-    public static int getMaxNormalNexusSlots(Iterable<ItemStack> contents, int defaultSlots) {
-        if (contents == null) return Math.max(1, defaultSlots);
-        int max = 0;
-        for (ItemStack stack : contents) {
-            if (!isNexusItem(stack)) continue;
-            int slots = getSlots(stack);
-            if (slots <= 0) slots = defaultSlots;
-            if (slots > max) max = slots;
-        }
-        return Math.max(1, max == 0 ? defaultSlots : max);
-    }
-
-    public static int getGeneration(ItemStack item) {
-        if (item == null || item.getType() == Material.AIR) return 0;
-        ItemMeta meta = item.getItemMeta();
-        if (meta == null) return 0;
-        if (NEXUS_GEN_KEY == null) return 0;
-        Integer gen = meta.getPersistentDataContainer().get(NEXUS_GEN_KEY, PersistentDataType.INTEGER);
-        if (gen == null) gen = meta.getPersistentDataContainer().get(PREVIOUS_GENERATION_KEY, PersistentDataType.INTEGER);
-        return gen == null ? 0 : gen;
-    }
-
-    public static boolean isNormalNexus(ItemStack item) {
-        return isNexusItem(item);
     }
 
     public static boolean isNexusItem(ItemStack item) {
@@ -444,21 +319,4 @@ public final class NexusItem {
         return meta.getPersistentDataContainer().has(PREVIOUS_ITEM_KEY, PersistentDataType.BYTE);
     }
 
-    private static String prettyName(Material material) {
-        if (material == null) return "Unknown";
-        String raw = material.name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ');
-        StringBuilder out = new StringBuilder(raw.length());
-        boolean upperNext = true;
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            if (c == ' ') {
-                upperNext = true;
-                out.append(c);
-                continue;
-            }
-            out.append(upperNext ? Character.toUpperCase(c) : c);
-            upperNext = false;
-        }
-        return out.toString();
-    }
 }

@@ -334,11 +334,11 @@ public final class NexusUpgradeListener implements Listener {
 
         // The recipe reserves the current and legacy carriers for its single NEXUS ingredient.
         for (ItemStack input : matrix) {
-            if (empty(input) || !NexusItem.isNormalCarrier(input.getType()) || !NexusItem.isNormalNexus(input)) continue;
+            if (empty(input) || !NexusItem.isNormalCarrier(input.getType()) || !NexusItem.isNexusItem(input)) continue;
 
             ItemStack upgraded = withoutCraftToken(input);
             upgraded.setAmount(1);
-            NexusItem.applyDisplayMode(upgraded, false);
+            NexusItem.applyDisplayMode(upgraded);
             NexusItem.setSlots(upgraded, slots);
             return upgraded;
         }

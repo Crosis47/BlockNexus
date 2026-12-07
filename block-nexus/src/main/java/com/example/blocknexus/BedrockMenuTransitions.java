@@ -29,9 +29,38 @@ final class BedrockMenuTransitions implements Listener {
 
     private final NexusPlugin plugin;
     private final Map<UUID, BukkitTask> pending = new HashMap<>();
+    private final Map<UUID, Object> pendingForms = new HashMap<>();
 
     BedrockMenuTransitions(NexusPlugin plugin) {
         this.plugin = plugin;
+    }
+
+    void navigate(Player player, InventoryView source, BooleanSupplier canOpen, Runnable open) {
+        if (!schedule(player, source, canOpen, open)) updateNextTick(player, source, canOpen, open);
+    }
+
+    void updateNextTick(Player player, InventoryView source, BooleanSupplier allowed, Runnable update) {
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (canReplace(player, source, allowed)) update.run();
+        });
+    }
+
+    Runnable resumeAfterForm(Player player, BooleanSupplier canOpen, Runnable reopen) {
+        UUID playerId = player.getUniqueId();
+        InventoryView source = player.getOpenInventory();
+        Object ticket = new Object();
+        pendingForms.put(playerId, ticket);
+        // Geyser or Floodgate can deliver form results from a thread other than Bukkit's main thread.
+        return () -> {
+            if (!plugin.isEnabled()) return;
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (pendingForms.remove(playerId, ticket) && canReplace(player, source, canOpen)) reopen.run();
+            });
+        };
+    }
+
+    private static boolean canReplace(Player player, InventoryView source, BooleanSupplier canOpen) {
+        return player.isOnline() && player.getOpenInventory() == source && canOpen.getAsBoolean();
     }
 
     boolean schedule(Player player, InventoryView source, Runnable open) {
@@ -46,7 +75,8 @@ final class BedrockMenuTransitions implements Listener {
 
         pending.put(playerId, Bukkit.getScheduler().runTask(plugin, () -> {
             pending.remove(playerId);
-            if (!player.isOnline() || player.getOpenInventory() != source || !canOpen.getAsBoolean()) return;
+            if (!canReplace(player, source, canOpen)) return;
+            pendingForms.remove(playerId);
             if (isPlayerInventory(source)) {
                 open.run();
                 return;
@@ -76,7 +106,7 @@ final class BedrockMenuTransitions implements Listener {
 
             @Override
             public void run() {
-                if (!player.isOnline() || player.getOpenInventory() != closed || !canOpen.getAsBoolean()) {
+                if (!canReplace(player, closed, canOpen)) {
                     BedrockMenuTransitions.this.cancel(playerId);
                     return;
                 }
@@ -107,7 +137,7 @@ final class BedrockMenuTransitions implements Listener {
         UUID playerId = player.getUniqueId();
         pending.put(playerId, Bukkit.getScheduler().runTaskLater(plugin, () -> {
             pending.remove(playerId);
-            if (player.isOnline() && player.getOpenInventory() == closed && canOpen.getAsBoolean()) open.run();
+            if (canReplace(player, closed, canOpen)) open.run();
         }, delay));
     }
 
@@ -134,11 +164,13 @@ final class BedrockMenuTransitions implements Listener {
     private void cancel(UUID playerId) {
         BukkitTask task = pending.remove(playerId);
         if (task != null) task.cancel();
+        pendingForms.remove(playerId);
     }
 
     void cancelAll() {
         pending.values().forEach(BukkitTask::cancel);
         pending.clear();
+        pendingForms.clear();
     }
 
     private record GeyserCloseState(Object session, Method execute, Method closing, Method currentInventory) {

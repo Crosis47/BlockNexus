@@ -1,6 +1,5 @@
 package com.example.blocknexus;
 
-import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.InventoryView;
@@ -8,6 +7,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 public class NexusInstructionsGUI {
     private static final String BEDROCK_INSTRUCTIONS = """
@@ -36,16 +36,19 @@ public class NexusInstructionsGUI {
         this.plugin = plugin;
     }
 
-    void openBedrock(Player player, Runnable reopenNexus) {
-        InventoryView view = player.getOpenInventory();
-        Runnable onCloseButton = () -> Bukkit.getScheduler().runTask(plugin, () -> {
-            if (player.isOnline() && player.getOpenInventory() == view) reopenNexus.run();
+    void openBedrock(Player player, InventoryView parent, BooleanSupplier allowed, Runnable reopenNexus) {
+        BedrockMenuTransitions transitions = plugin.getBedrockMenuTransitions();
+        transitions.navigate(player, parent, allowed, () -> {
+            Runnable onFinished = transitions.resumeAfterForm(player, allowed, () -> {
+                if (player.getOpenInventory() != parent) reopenNexus.run();
+            });
+            if (BedrockPlayerDetector.sendTextForm(player, "Nexus Instructions", BEDROCK_INSTRUCTIONS, onFinished)) {
+                NexusSounds.playBookOpen(player);
+            } else {
+                player.sendMessage(BEDROCK_INSTRUCTIONS);
+                onFinished.run();
+            }
         });
-        if (BedrockPlayerDetector.sendTextForm(player, "Nexus Instructions", BEDROCK_INSTRUCTIONS, onCloseButton)) {
-            NexusSounds.playBookOpen(player);
-        } else {
-            player.sendMessage(BEDROCK_INSTRUCTIONS);
-        }
     }
 
     ItemStack menuBook(boolean bedrock) {

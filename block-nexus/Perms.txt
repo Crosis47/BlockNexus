@@ -2,41 +2,64 @@ Block Nexus permissions
 
 blocknexus.use (default true)
   Allows opening and using the Nexus.
+  Also grants blocknexus.place, blocknexus.autodeposit, blocknexus.void-filter, blocknexus.upgrade, blocknexus.upgrade.diamond, blocknexus.leaderboard, blocknexus.cull.
+
 blocknexus.place (default true)
   Allows placement from Nexus storage.
+
 blocknexus.autodeposit (default true)
   Allows automatic pickup deposits.
+
+blocknexus.void-filter (default true)
+  Allows editing and using the Void Filter in permitted world groups.
+
 blocknexus.enderchest (default true)
-  Allows opening the Ender Chest shortcut after crafting one.
+  Allows opening the Ender Chest shortcut after crafting one in the current world or a world that shares the unlock.
+
 blocknexus.upgrade (default true)
-  Allows crafting and smithing Nexus upgrades.
+  Allows Nexus upgrades.
+
 blocknexus.upgrade.diamond (default true)
-  Allows the diamond-block crafting upgrade.
-blocknexus.upgrade.netherite (default true)
-  Allows the netherite smithing upgrade.
+  Allows the configured diamond-block crafting upgrade.
+
 blocknexus.leaderboard (default true)
-  Allows viewing the storage leaderboard.
+  Allows viewing the current and lifetime storage leaderboards.
+
 blocknexus.cull (default true)
   Allows toggling pickup overflow culling.
+
 blocknexus.admin.give.self (default op)
   Allows giving yourself a Block Nexus.
+
 blocknexus.admin.give.others (default op)
   Allows giving another player a Block Nexus.
+
 blocknexus.admin.reload (default op)
   Allows reloading Block Nexus.
+
 blocknexus.admin.inspect (default op)
   Allows inspecting player storage.
+
 blocknexus.admin.adjust (default op)
   Allows editing stored block counts.
+
 blocknexus.admin.reset (default op)
   Allows resetting player storage.
+
 blocknexus.admin.reset-database (default op)
   Allows scheduling or cancelling a reset of the Block Nexus database.
+
 blocknexus.admin.world-groups (default op)
   Allows managing Multidimensional Nexus world groups.
+
 blocknexus.admin.bins (default op)
   Allows setting the number of unlocked nodes.
+
 blocknexus.admin.merge (default op)
   Allows copying server-mode storage into player mode.
+
 blocknexus.reload (default op)
-  Allows reloading Block Nexus.
+  Compatibility alias for blocknexus.admin.reload.
+  Also grants blocknexus.admin.reload.
+
+World-group allow settings can restrict otherwise permitted features.

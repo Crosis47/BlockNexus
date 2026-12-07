@@ -1,5 +1,7 @@
 package com.example.blocknexus;
 
+import com.example.blocknexus.StorageManager.LedgerKey;
+
 import org.bukkit.Material;
 
 import java.sql.Connection;
@@ -9,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
@@ -38,7 +41,6 @@ final class NetworkedBins {
                   Map<UUID, Integer> balances, List<StorageManager.OverdraftNotice> notices) {}
 
     // Only the server thread prepares and publishes membership changes.
-    private record Member(UUID player, Bin bin) {}
     private record Remainder(UUID member, long numerator) {}
     // Transfers while linked to this network or one absorbed into it, including earlier memberships.
     record Activity(long deposited, long withdrawn) {
@@ -75,13 +77,21 @@ final class NetworkedBins {
         }
     }
 
+    static final String ACTIVE_HISTORY_SQL = """
+        SELECT history.network_id, history.player_uuid, history.world_group, history.mode, history.material,
+               history.active, history.deposited, history.withdrawn
+        FROM (SELECT DISTINCT network_id FROM nexus_network_members WHERE active=1) active_networks
+        JOIN nexus_network_members history ON history.network_id=active_networks.network_id
+        """;
+
+    private static final String ACTIVE_HISTORY_INDEX = "nexus_active_networks";
     private static final long INVITE_DURATION = Duration.ofMinutes(5).toNanos();
     static final int MAX_INVITES_PER_RECIPIENT = 32;
     static final int MAX_PENDING_INVITES = 4096;
     private final StorageManager storage;
     private final LongSupplier nanoTime;
     private final Map<UUID, Network> networks = new HashMap<>();
-    private final Map<Member, Network> memberships = new HashMap<>();
+    private final Map<LedgerKey, Map<String, Network>> memberships = new HashMap<>();
     private final Map<UUID, List<PendingInvite>> invitations = new HashMap<>();
 
     NetworkedBins(StorageManager storage, StorageDatabase database) throws SQLException {
@@ -94,11 +104,7 @@ final class NetworkedBins {
         try (Connection conn = database.openConnection(); var st = conn.createStatement()) {
             ensureSchema(conn, database);
             // Retain prior activity for members who may rejoin an active network.
-            try (var rows = st.executeQuery("""
-                SELECT network_id, player_uuid, world_group, mode, material, active, deposited, withdrawn
-                FROM nexus_network_members
-                WHERE network_id IN (SELECT network_id FROM nexus_network_members WHERE active=1)
-                """)) {
+            try (var rows = st.executeQuery(ACTIVE_HISTORY_SQL)) {
                 while (rows.next()) {
                     UUID id = UUID.fromString(rows.getString(1));
                     UUID player = UUID.fromString(rows.getString(2));
@@ -127,7 +133,7 @@ final class NetworkedBins {
                 singletons.forEach(networks::remove);
             }
             for (Network network : networks.values()) {
-                for (UUID player : network.members()) memberships.put(new Member(player, network.bin()), network);
+                for (UUID player : network.members()) indexMember(network, player);
             }
         }
     }
@@ -152,20 +158,28 @@ final class NetworkedBins {
                     CREATE UNIQUE INDEX IF NOT EXISTS nexus_one_active_membership
                     ON nexus_network_members (player_uuid, world_group, mode, material) WHERE active=1
                     """);
+                st.execute("""
+                    CREATE INDEX IF NOT EXISTS nexus_active_networks
+                    ON nexus_network_members (network_id) WHERE active=1
+                    """);
                 return;
             }
-            // Inactive rows retain activity history. A NULL generated key leaves them outside uniqueness.
-            try (var indexes = conn.getMetaData().getIndexInfo(conn.getCatalog(), null, "nexus_network_members", true, false)) {
-                while (indexes.next()) {
-                    if ("nexus_one_active_membership".equals(indexes.getString("INDEX_NAME"))) return;
-                }
+            Set<String> indexes = new HashSet<>();
+            try (var rows = conn.getMetaData().getIndexInfo(conn.getCatalog(), null, "nexus_network_members", false, false)) {
+                while (rows.next()) indexes.add(rows.getString("INDEX_NAME"));
             }
-            st.execute("""
-                ALTER TABLE nexus_network_members
-                ADD COLUMN active_player_uuid VARCHAR(36)
-                    GENERATED ALWAYS AS (CASE WHEN active=1 THEN player_uuid ELSE NULL END) VIRTUAL,
-                ADD UNIQUE INDEX nexus_one_active_membership (active_player_uuid, world_group, mode, material)
-                """);
+            if (!indexes.contains("nexus_one_active_membership")) {
+                // Inactive rows retain activity history. A NULL generated key leaves them outside uniqueness.
+                st.execute("""
+                    ALTER TABLE nexus_network_members
+                    ADD COLUMN active_player_uuid VARCHAR(36)
+                        GENERATED ALWAYS AS (CASE WHEN active=1 THEN player_uuid ELSE NULL END) VIRTUAL,
+                    ADD UNIQUE INDEX nexus_one_active_membership (active_player_uuid, world_group, mode, material)
+                    """);
+            }
+            if (!indexes.contains(ACTIVE_HISTORY_INDEX)) {
+                st.execute("CREATE INDEX " + ACTIVE_HISTORY_INDEX + " ON nexus_network_members (active, network_id)");
+            }
         } catch (SQLException failure) {
             if (failure.getErrorCode() == 19 || failure.getErrorCode() == 2067 || failure.getErrorCode() == 1062) {
                 throw new SQLException("Duplicate active Nexus memberships must be resolved before loading this ledger.", failure);
@@ -179,42 +193,44 @@ final class NetworkedBins {
     }
 
     synchronized boolean linked(UUID player, Bin bin) {
-        return memberships.containsKey(new Member(player, bin));
+        return networkFor(player, bin) != null;
     }
 
     synchronized boolean allowsAdminEdit(UUID player, NexusPlugin.AdminScope scope, String material) {
         Bin bin = new Bin(scope.worldGroup(), scope.mode(), material);
-        return material == null ? materials(player, bin).isEmpty() : !linked(player, bin);
+        return material == null ? !memberships.containsKey(ledger(player, bin)) : !linked(player, bin);
     }
 
     synchronized UUID networkId(UUID player, Bin bin) {
-        Network network = memberships.get(new Member(player, bin));
+        Network network = networkFor(player, bin);
         return network == null ? null : network.id();
     }
 
     synchronized List<UUID> members(UUID player, Bin bin) {
-        Network network = memberships.get(new Member(player, bin));
+        Network network = networkFor(player, bin);
         return network == null ? List.of() : List.copyOf(network.members());
     }
 
     synchronized Activity activity(UUID player, Bin bin) {
-        Network network = memberships.get(new Member(player, bin));
+        Network network = networkFor(player, bin);
         return network == null ? Activity.NONE : network.activity().getOrDefault(player, Activity.NONE);
     }
 
     synchronized Set<String> materials(UUID player, Bin scope) {
-        Set<String> materials = new TreeSet<>();
-        for (Member member : memberships.keySet()) {
-            Bin bin = member.bin();
-            if (member.player().equals(player) && bin.worldGroup().equals(scope.worldGroup()) && bin.mode() == scope.mode()) {
-                materials.add(bin.material());
-            }
-        }
-        return materials;
+        return new TreeSet<>(memberships.getOrDefault(ledger(player, scope), Map.of()).keySet());
+    }
+
+    private static LedgerKey ledger(UUID player, Bin bin) {
+        return new LedgerKey(bin.mode(), bin.worldGroup(), player);
+    }
+
+    private Network networkFor(UUID player, Bin bin) {
+        var entries = memberships.get(ledger(player, bin));
+        return entries == null ? null : entries.get(bin.material());
     }
 
     synchronized long total(UUID player, Bin bin) {
-        Network network = memberships.get(new Member(player, bin));
+        Network network = networkFor(player, bin);
         if (network == null) return own(player, bin);
         long total = 0;
         for (UUID member : network.members()) total += own(member, bin);
@@ -392,8 +408,7 @@ final class NetworkedBins {
         return storage.saveNetworkChange(change, player, null, List.of(), main,
             () -> stillLinked.getAsBoolean() ? Status.COMMITTED : Status.CHANGED, () -> {
                 for (UUID member : leaving) {
-                    memberships.remove(new Member(member, bin));
-                    network.members().remove(member);
+                    removeMember(network, member);
                 }
                 if (network.members().isEmpty()) networks.remove(network.id());
                 pruneInvitations();
@@ -461,7 +476,21 @@ final class NetworkedBins {
 
     private void addMember(Network network, UUID player) {
         network.members().add(player);
-        memberships.put(new Member(player, network.bin()), network);
+        indexMember(network, player);
+    }
+
+    private void indexMember(Network network, UUID player) {
+        Bin bin = network.bin();
+        memberships.computeIfAbsent(ledger(player, bin), key -> new HashMap<>()).put(bin.material(), network);
+    }
+
+    private void removeMember(Network network, UUID player) {
+        Bin bin = network.bin();
+        LedgerKey key = ledger(player, bin);
+        var entries = memberships.get(key);
+        entries.remove(bin.material(), network);
+        if (entries.isEmpty()) memberships.remove(key);
+        network.members().remove(player);
     }
 
     private void collapseEquivalentInvitations() {
@@ -491,10 +520,10 @@ final class NetworkedBins {
     }
 
     synchronized void publishTransfer(UUID player, Bin bin, int delta) {
-        Network network = memberships.get(new Member(player, bin));
+        Network network = networkFor(player, bin);
         if (network == null) return;
         network.activity().merge(player, new Activity(Math.max(0, delta), Math.max(0L, -(long) delta)), Activity::add);
-        storage.networkDisplaysChanged(network.members());
+        storage.networkDisplaysChanged(network.members(), bin.material());
     }
 
     synchronized int available(UUID player, Bin bin) {

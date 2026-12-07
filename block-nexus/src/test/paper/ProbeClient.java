@@ -5,6 +5,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.cloudburstmc.math.vector.Vector3i;
 import org.geysermc.mcprotocollib.network.Session;
 import org.geysermc.mcprotocollib.network.event.session.DisconnectedEvent;
 import org.geysermc.mcprotocollib.network.event.session.SessionAdapter;
@@ -12,6 +13,9 @@ import org.geysermc.mcprotocollib.network.factory.ClientNetworkSessionFactory;
 import org.geysermc.mcprotocollib.network.packet.Packet;
 import org.geysermc.mcprotocollib.protocol.MinecraftProtocol;
 import org.geysermc.mcprotocollib.protocol.data.game.ClientCommand;
+import org.geysermc.mcprotocollib.protocol.data.game.entity.object.Direction;
+import org.geysermc.mcprotocollib.protocol.data.game.entity.player.Hand;
+import org.geysermc.mcprotocollib.protocol.data.game.entity.player.PlayerAction;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ClickItemAction;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ContainerAction;
 import org.geysermc.mcprotocollib.protocol.data.game.inventory.ContainerActionType;
@@ -26,11 +30,17 @@ import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.play
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.inventory.ClientboundContainerSetContentPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.inventory.ClientboundContainerSetSlotPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.inventory.ClientboundOpenScreenPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.level.ClientboundSoundPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.title.ClientboundSetActionBarTextPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundClientCommandPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.ServerboundPlayerLoadedPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.inventory.ServerboundContainerClickPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.inventory.ServerboundPickItemFromBlockPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.inventory.ServerboundPickItemFromEntityPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.inventory.ServerboundSetCreativeModeSlotPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.level.ServerboundAcceptTeleportationPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundPlayerActionPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.ServerboundUseItemOnPacket;
 import org.geysermc.geyser.platform.spigot.shaded.net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 public final class ProbeClient {
@@ -41,6 +51,8 @@ public final class ProbeClient {
             .setProtocol(new MinecraftProtocol("NexusProbe")).create();
         var gestures = new CreativeGestures();
         var crafts = new CraftGestures();
+        var placement = new PlacementGestures();
+        var feedback = new FeedbackPackets();
         session.addListener(new SessionAdapter() {
             @Override
             public void packetReceived(Session session, Packet packet) {
@@ -53,8 +65,25 @@ public final class ProbeClient {
                     session.send(new ServerboundClientCommandPacket(ClientCommand.PERFORM_RESPAWN));
                 } else if (packet instanceof ClientboundSystemChatPacket chat) {
                     String message = PlainTextComponentSerializer.plainText().serialize(chat.getContent());
+                    if (message.startsWith("Nexus pick probe ")) {
+                        String[] target = message.substring("Nexus pick probe ".length()).split(" ");
+                        if (target[0].equals("entity")) {
+                            session.send(new ServerboundPickItemFromEntityPacket(Integer.parseInt(target[1]), false));
+                        } else {
+                            var pos = Vector3i.from(Integer.parseInt(target[1]), Integer.parseInt(target[2]), Integer.parseInt(target[3]));
+                            session.send(new ServerboundPickItemFromBlockPacket(pos, false));
+                        }
+                    }
                     if (message.endsWith("for Basalt. Open Node Networking → Invitations.")) {
                         System.out.println("NEXUS_BASALT_INVITATION");
+                    }
+                    if (message.startsWith("Open or exit")) {
+                        System.out.println("NEXUS_INSTRUCTIONS_FALLBACK");
+                    }
+                    if (message.startsWith("Available: ")) {
+                        System.out.println("NEXUS_RECOVERY_LIST " + message.substring("Available: ".length()));
+                    } else if (message.equals("No hidden stock is available to recover in this Nexus.")) {
+                        System.out.println("NEXUS_RECOVERY_LIST_EMPTY");
                     }
                     if (message.equals("Void Filter failure check begins")) {
                         System.out.println("VOID_FILTER_PACKET FAILURE_CHECK_BEGIN");
@@ -69,8 +98,10 @@ public final class ProbeClient {
                         System.out.println("VOID_FILTER_PACKET SUCCESS");
                     }
                 }
+                feedback.receive(packet);
                 gestures.receive(session, packet);
                 crafts.receive(session, packet);
+                placement.receive(session, packet);
             }
 
             @Override
@@ -82,6 +113,66 @@ public final class ProbeClient {
         });
         session.connect(true);
         System.exit(done.await(90, TimeUnit.SECONDS) ? 0 : 1);
+    }
+
+    private static final class FeedbackPackets {
+        private boolean capturing;
+
+        void receive(Packet packet) {
+            if (packet instanceof ClientboundSystemChatPacket chat) {
+                String text = PlainTextComponentSerializer.plainText().serialize(chat.getContent());
+                if (text.equals("Nexus feedback begins")) {
+                    capturing = true;
+                    System.out.println("P3_01 BEGIN");
+                } else if (text.equals("Nexus feedback ends")) {
+                    capturing = false;
+                    System.out.println("P3_01 END");
+                } else if (capturing) {
+                    message(text, chat.isOverlay());
+                }
+            } else if (capturing && packet instanceof ClientboundSetActionBarTextPacket actionBar) {
+                message(PlainTextComponentSerializer.plainText().serialize(actionBar.getText()), true);
+            } else if (capturing && packet instanceof ClientboundSoundPacket sound) {
+                String key = sound.getSound().getName();
+                if (!key.contains(":")) key = "minecraft:" + key;
+                if (sound.getCategory().name().equals("PLAYER") && (key.contains("soul_escape")
+                    || key.contains("block.ender_chest") || key.contains("block.vault.insert_item") || key.contains("item.bundle"))) {
+                    System.out.println("P3_01 PERSONAL " + key);
+                }
+                if (sound.getCategory().name().equals("BLOCK") && key.contains("block.ender_chest")) {
+                    System.out.println("P3_01 WORLD " + key);
+                }
+            }
+        }
+
+        private void message(String text, boolean overlay) {
+            if (text.equals("Deep within the Nexus, a trace of the End lingers.")) {
+                System.out.println("P3_01 UNLOCK " + (overlay ? "ACTION_BAR" : "CHAT"));
+            } else if (text.equals("Your inventory is full.")) {
+                System.out.println("P3_01 FULL");
+            } else if (text.contains("released 11 excess blocks")) {
+                System.out.println("P3_01 CULL");
+            }
+        }
+    }
+
+    private static final class PlacementGestures {
+        private int sequence;
+
+        void receive(Session session, Packet packet) {
+            if (!(packet instanceof ClientboundSystemChatPacket chat)) return;
+            String text = PlainTextComponentSerializer.plainText().serialize(chat.getContent());
+            if (!text.startsWith("Nexus placement probe ")) return;
+            var parts = text.substring("Nexus placement probe ".length()).split(" ");
+            if (parts[0].equals("place")) {
+                var support = Vector3i.from(Integer.parseInt(parts[1]), Integer.parseInt(parts[2]), Integer.parseInt(parts[3]));
+                session.send(new ServerboundUseItemOnPacket(support, Direction.UP, Hand.MAIN_HAND,
+                    .5f, 1f, .5f, false, false, ++sequence));
+            } else {
+                PlayerAction action = parts[0].equals("drop-stack") ? PlayerAction.DROP_ITEM_STACK : PlayerAction.DROP_ITEM;
+                session.send(new ServerboundPlayerActionPacket(action, Vector3i.ZERO, Direction.DOWN, ++sequence));
+            }
+        }
     }
 
     private static final class CraftGestures {

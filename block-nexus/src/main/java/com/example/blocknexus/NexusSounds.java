@@ -21,6 +21,10 @@ final class NexusSounds {
     private NexusSounds() {
     }
 
+    static boolean isEnabled(Player player, StorageManager storage) {
+        return player != null && storage != null && storage.isSoundEffectsEnabled(player.getUniqueId());
+    }
+
     static void playBookOpen(Player player) {
         playBundleInsert(player);
     }
@@ -67,9 +71,8 @@ final class NexusSounds {
     }
 
     private static void playLater(NexusPlugin plugin, Player player, String soundKey, float volume, float pitch, long delay) {
-        plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
-            if (player.isOnline()) play(player, soundKey, volume, pitch);
-        }, delay);
+        // Play through the same preference check when the layer is due.
+        plugin.getServer().getScheduler().runTaskLater(plugin, () -> play(player, soundKey, volume, pitch), delay);
     }
 
     private static void playSoulEscape(Player player) {
@@ -103,9 +106,8 @@ final class NexusSounds {
     }
 
     private static boolean play(Player player, String soundKey, float volume, float pitch) {
-        if (player == null || soundKey == null || soundKey.isEmpty()) return false;
         NexusPlugin plugin = NexusPlugin.getInstance();
-        if (plugin != null && plugin.getStorageManager() != null && !plugin.getStorageManager().isSoundEffectsEnabled(player.getUniqueId())) return false;
+        if (plugin == null || !isEnabled(player, plugin.getStorageManager()) || !player.isOnline()) return false;
         try {
             player.playSound(player.getLocation(), soundKey, SoundCategory.PLAYERS, volume, pitch);
             return true;
