@@ -241,8 +241,10 @@ class StorageManagerTest {
         var scope = new NexusPlugin.AdminScope("builders", NexusTrackingManager.TrackingMode.PLAYER);
         var storage = new StorageManager(plugin, database, new TransferOutbox(folder.resolve("transfers")));
         try {
-            storage.logAdminAudit(scope, target, "RESET", null, -7, null, "CONSOLE");
-            storage.databaseWriter().submit(() -> {}).get(5, TimeUnit.SECONDS);
+            storage.setAmount(scope.mode(), scope.worldGroup(), target, "STONE", 10);
+            var result = storage.adjustAdminAmount(scope, target, "STONE", -7, true, "ADD",
+                new StorageManager.AdminActor(null, "CONSOLE"));
+            assertEquals(StorageManager.AdminStatus.APPLIED, result.status());
             try (var connection = database.openConnection(); var sql = connection.createStatement();
                  var rows = sql.executeQuery("SELECT action, world_group, mode, delta FROM nexus_admin_audit ORDER BY id")) {
                 assertTrue(rows.next());
@@ -250,7 +252,7 @@ class StorageManagerTest {
                 assertNull(rows.getString("world_group"));
                 assertNull(rows.getString("mode"));
                 assertTrue(rows.next());
-                assertEquals("RESET", rows.getString("action"));
+                assertEquals("ADD", rows.getString("action"));
                 assertEquals("builders", rows.getString("world_group"));
                 assertEquals("player", rows.getString("mode"));
                 assertEquals(-7, rows.getInt("delta"));

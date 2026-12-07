@@ -360,13 +360,6 @@ public class NexusGUI implements Listener {
             plugin.getStorageManager(), material);
     }
 
-    Integer availableNetworkNodeSlot(Player player, Material material) {
-        if (!hasNormalNexus(player) || !plugin.getNexusTrackingManager().isPlayerSelectableTrackingEnabled()
-            || !plugin.isNexusStorableMaterial(material)) return null;
-        return plugin.getNexusTrackingManager().findOfferSlot(bindingScope(player).worldGroup(),
-            player.getUniqueId(), material, unlockedNetworkSlots(player));
-    }
-
     boolean hasBoundNetworkNode(UUID player, NetworkedBins.Bin bin, Material material) {
         if (bin.mode() != plugin.getNexusTrackingManager().getTrackingMode()) return false;
         if (bin.mode() == NexusTrackingManager.TrackingMode.SERVER) return hasServerNode(material);
@@ -1238,7 +1231,9 @@ public class NexusGUI implements Listener {
         UUID playerId = player.getUniqueId();
         StorageManager storage = plugin.getStorageManager();
         if (storage.isTrashFilterWritePending(playerId)) {
-            player.sendMessage("\u00A77A Void Filter edit is still saving.");
+            player.sendMessage(storage.isTrashFilterRecoveryPending(playerId)
+                ? "\u00A77This Void Filter edit is waiting for recovery. Contact a server administrator."
+                : "\u00A77A Void Filter edit is still saving.");
             return;
         }
         var current = storage.getTrashFilterEntry(playerId, rawSlot);
@@ -1286,13 +1281,10 @@ public class NexusGUI implements Listener {
         ItemStack sample = offered == null ? null : offered.clone();
         ItemStack remaining = offered == null ? null : remainder(offered, 1);
         ItemStack returned = offered == null ? expected.sample() : null;
-        if (sample != null) {
-            sample.setAmount(1);
-            view.setCursor(remaining);
-        }
+        if (sample != null) sample.setAmount(1);
 
-        // Hold the offered sample while SQL is pending. Nothing in the writer reads Bukkit state.
-        var write = storage.changeTrashFilter(playerId, slot, expected, sample,
+        // Record custody before changing the cursor. The SQL writer never touches Bukkit inventory state.
+        var write = storage.changeTrashFilter(playerId, slot, expected, sample, () -> setTrashFilterCursor(view, remaining),
             callback -> Bukkit.getScheduler().runTask(plugin, callback));
         long revision = plugin.menuRevision();
         var sessionCheck = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
@@ -1303,23 +1295,30 @@ public class NexusGUI implements Listener {
         }, 1L, 1L);
         write.completion().thenAccept(result -> {
             sessionCheck.cancel();
+            Player online = Bukkit.getPlayer(playerId);
+            var refund = storage.trashFilterReturn(write.custodyId());
             if (result == StorageManager.TrashFilterResult.COMMITTED) {
-                publishTrashFilterEdit(player, slot, expected, sample, returned);
+                int delivered = returnTrashFilterSample(online, refund);
+                publishTrashFilterEdit(online, slot, expected, sample, returned, delivered);
                 return;
             }
-            Player online = Bukkit.getPlayer(playerId);
-            if (sample != null) {
+            if (refund != null) {
                 if (online == player && !player.isDead() && player.getOpenInventory() == view
                     && sameTrashFilterCursor(view.getCursor(), remaining)) {
-                    view.setCursor(offered);
+                    storage.deliverTrashFilterReturn(refund, amount -> {
+                        setTrashFilterCursor(view, offered);
+                        return amount;
+                    });
                 } else {
-                    returnTrashFilterSample(playerId, sample);
+                    returnTrashFilterSample(online, refund);
                 }
             }
             if (online != null) {
-                online.sendMessage(result == StorageManager.TrashFilterResult.CANCELLED
-                    ? "\u00A77The Void Filter edit was cancelled."
-                    : "\u00A77The Void Filter could not save this change. Try again.");
+                online.sendMessage(switch (result) {
+                    case CANCELLED -> "\u00A77The Void Filter edit was cancelled.";
+                    case UNCONFIRMED -> "\u00A77This Void Filter edit is waiting for recovery. Contact a server administrator.";
+                    default -> "\u00A77The Void Filter could not save this change. Try again.";
+                });
             }
         });
     }
@@ -1328,13 +1327,17 @@ public class NexusGUI implements Listener {
         return expected == null ? isEmpty(current) : expected.equals(current);
     }
 
-    private void publishTrashFilterEdit(Player player, int slot, StorageManager.TrashFilterEntry expected,
-                                        ItemStack sample, ItemStack returned) {
-        UUID playerId = player.getUniqueId();
-        Player online = Bukkit.getPlayer(playerId);
-        boolean delivered = returned == null || returnTrashFilterSample(playerId, returned);
-        if (online == null) return;
+    private static void setTrashFilterCursor(InventoryView view, ItemStack item) {
+        view.setCursor(item);
+        if (!sameTrashFilterCursor(view.getCursor(), item)) {
+            throw new IllegalStateException("Void Filter cursor movement could not be confirmed.");
+        }
+    }
 
+    private void publishTrashFilterEdit(Player online, int slot, StorageManager.TrashFilterEntry expected,
+                                        ItemStack sample, ItemStack returned, int delivered) {
+        if (online == null) return;
+        UUID playerId = online.getUniqueId();
         InventoryView current = online.getOpenInventory();
         if (current.getTopInventory().getHolder() instanceof VoidFilterView
             && canDispatchPersonal(online, current) && plugin.canUseVoidFilter(online)) {
@@ -1348,30 +1351,34 @@ public class NexusGUI implements Listener {
                 : "\u00A75Repaired and activated the Void Filter entry.");
         } else if (returned == null) {
             online.sendMessage("\u00A77Cleared the inactive Void Filter entry.");
-        } else if (delivered) {
-            online.sendMessage("\u00A77Returned " + returned.getAmount() + " × "
-                + prettyName(returned.getType()) + " to your inventory.");
+        } else if (delivered > 0) {
+            online.sendMessage("\u00A77Returned " + delivered + " × " + prettyName(returned.getType()) + " to your inventory.");
         }
     }
 
-    private boolean returnTrashFilterSample(UUID playerId, ItemStack sample) {
+    private int returnTrashFilterSample(Player player, VoidFilterCustody.Entry refund) {
+        if (refund == null || player == null || player.isDead()) return 0;
         StorageManager storage = plugin.getStorageManager();
-        Player player = Bukkit.getPlayer(playerId);
-        if (player == null || player.isDead()) {
-            storage.keepTrashFilterReturn(playerId, sample);
-            return false;
+        ItemStack sample = storage.trashFilterReturnItem(refund);
+        if (sample == null) return 0;
+        int moved = 0;
+        if (getInventoryCapacity(player, sample) >= sample.getAmount()) {
+            moved = storage.deliverTrashFilterReturn(refund, amount -> {
+                var leftovers = player.getInventory().addItem(sample);
+                return amount - leftovers.values().stream().mapToInt(ItemStack::getAmount).sum();
+            });
         }
-        var leftovers = player.getInventory().addItem(sample.clone());
-        if (leftovers.isEmpty()) return true;
-        leftovers.values().forEach(item -> storage.keepTrashFilterReturn(playerId, item));
-        player.sendMessage("\u00A77A Void Filter item is waiting. Make room and reopen the filter to collect it.");
-        return false;
+        if (storage.trashFilterReturn(refund.id()) != null) {
+            player.sendMessage("\u00A77A Void Filter item is waiting. Make room and reopen the filter to collect it.");
+        }
+        return moved;
     }
 
     private void deliverTrashFilterReturns(Player player) {
-        UUID playerId = player.getUniqueId();
-        plugin.getStorageManager().takeTrashFilterReturns(playerId).forEach(item -> returnTrashFilterSample(playerId, item));
+        plugin.getStorageManager().trashFilterReturns(player.getUniqueId())
+            .forEach(refund -> returnTrashFilterSample(player, refund));
     }
+
 
     @EventHandler
     public void onTrashFilterReturnJoin(PlayerJoinEvent event) {

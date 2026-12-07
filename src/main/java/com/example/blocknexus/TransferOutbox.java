@@ -24,6 +24,7 @@ final class TransferOutbox implements AutoCloseable {
     private final UUID writer = UUID.randomUUID();
     private long sequence;
     private FileChannel lease;
+    private VoidFilterCustody filterCustody;
 
     record AdminAudit(StorageManager.AdminActor actor, long timestamp) {}
 
@@ -51,6 +52,11 @@ final class TransferOutbox implements AutoCloseable {
 
     static Path directory(Path pluginDirectory) {
         return pluginDirectory.resolve("transfer-outbox");
+    }
+
+    VoidFilterCustody filterCustody() throws IOException {
+        if (filterCustody == null) filterCustody = new VoidFilterCustody(directory);
+        return filterCustody;
     }
 
     void acquire() throws IOException {
@@ -196,11 +202,14 @@ final class TransferOutbox implements AutoCloseable {
                 output.writeLong(audit.timestamp());
             }
         }
-        Path target = path(entry, suffix);
-        Path temporary = Files.createTempFile(directory, "transfer-", ".tmp");
+        writeAtomically(path(entry, suffix), bytes.toByteArray());
+    }
+
+    static void writeAtomically(Path target, byte[] bytes) throws IOException {
+        Path temporary = Files.createTempFile(target.getParent(), "transfer-", ".tmp");
         try {
             try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                ByteBuffer buffer = ByteBuffer.wrap(bytes.toByteArray());
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
                 while (buffer.hasRemaining()) channel.write(buffer);
                 channel.force(true);
             }

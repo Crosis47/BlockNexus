@@ -14,6 +14,7 @@ import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -130,7 +131,7 @@ class PaperSmokeIT {
                 String marker = switch (join) {
                     case 1 -> "CUSTODY_RETRY_PASS";
                     case 2 -> "CUSTODY_JOIN_2_PASS";
-                    default -> "LONG_LEADERBOARD_COMMANDS_PASS";
+                    default -> "VOID_FILTER_DEFERRED_RETURN_PASS";
                 };
                 Path clientFolder = Files.createDirectory(run.resolve("client-" + join));
                 Process client = start(clientFolder, clientLog, List.of(java(), "@" + clientArgs));
@@ -154,6 +155,7 @@ class PaperSmokeIT {
             String report = Files.readString(serverLog);
             for (String marker : List.of("CONFIG_TRANSACTION_PASS", "P3_02_SHORTCUT_ACCESS_PASS", "P3_01_FEEDBACK_PASS", "COMMAND_IDENTITIES_AND_DELIVERY_PASS", "P1_07_JAVA_LAYOUT_PASS", "P1_07_BEDROCK_LAYOUT_PASS", "P1_11_NAVIGATION_PASS",
                 "EMPTY_SERVER_NODES_PASS", "NEXUS_FIRST_PICKUP_PASS", "NEXUS_FIRST_FULL_HOTBAR_PLACEMENT_PASS", "PICKUP_PARTIAL_PASS", "PICKUP_NO_FIT_PASS", "PICKUP_CANCELLED_PASS",
+                "PICKUP_NATIVE_ADMISSION_FAILURE_PASS",
                 "CUSTODY_DEATH_DROP_PASS", "CUSTODY_KEEP_INVENTORY_PASS", "CUSTODY_LATE_KEEP_PASS",
                 "CUSTODY_CLEARED_KEEP_PASS", "CUSTODY_FULL_INVENTORY_PASS",
                 "CUSTODY_CURSOR_RESTORE_PASS", "CUSTODY_REPLACED_PASS", "CUSTODY_CURSOR_PASS", "CUSTODY_EXTERNAL_PASS",
@@ -194,8 +196,20 @@ class PaperSmokeIT {
                     "P3_01 FULL", "P3_01 FULL", "P3_01 FULL", "P3_01 CULL", "P3_01 END"),
                 feedback, () -> logs(run.resolve("client-1.log"), serverLog));
             var pickupSounds = clientPackets.stream().filter(line -> line.startsWith("NEXUS_PICKUP_SOUND ")).toList();
-            assertEquals(List.of("NEXUS_PICKUP_SOUND failed", "NEXUS_PICKUP_SOUND retry",
-                "NEXUS_PICKUP_SOUND PLAYER 0.2 1.8", "NEXUS_PICKUP_SOUND muted", "NEXUS_PICKUP_SOUND end"), pickupSounds);
+            var expectedPickupSounds = new java.util.ArrayList<String>();
+            var audiblePickups = Set.of("protected full fit", "protected partial fit", "protected zero fit",
+                "protected capped full fit", "protected capped partial fit", "protected capped zero fit",
+                "direct full fit", "direct partial fit", "direct zero fit", "direct capped full fit", "retry");
+            for (String phase : List.of("protected full fit", "protected partial fit", "protected zero fit",
+                "protected capped full fit", "protected capped partial fit", "protected capped zero fit",
+                "disabled auto-pickup", "ineligible block metadata", "attempt veto", "late attempt veto", "pickup delay",
+                "different owner", "legacy pickup veto with no room", "entity pickup veto with no room", "mutated zero-fit drop",
+                "direct full fit", "direct partial fit", "direct zero fit", "direct capped full fit",
+                "Void Filter with room", "Void Filter with zero room", "failed with vanilla room", "failed", "retry", "muted", "end")) {
+                expectedPickupSounds.add("NEXUS_PICKUP_SOUND " + phase);
+                if (audiblePickups.contains(phase)) expectedPickupSounds.add("NEXUS_PICKUP_SOUND PLAYER 0.2 1.8");
+            }
+            assertEquals(expectedPickupSounds, pickupSounds, () -> logs(run.resolve("client-1.log"), serverLog));
             var craftPackets = clientPackets.stream().filter(line -> line.startsWith("P1_14_")).toList();
             var expectedCraftPackets = new java.util.ArrayList<String>();
             for (String name : List.of("normal", "shift", "full-inventory", "blocked-cursor", "number-key",
@@ -228,8 +242,13 @@ class PaperSmokeIT {
 
         Files.createFile(run.resolve("expect-void-filter-restart"));
         Path warmLog = run.resolve("paper-sqlite-warm.log");
-        verifySqliteRestart(run, warmLog, command);
-        assertTrue(Files.readString(warmLog).contains("VOID_FILTER_RESTART_PASS"), () -> logs(warmLog));
+        try (var files = Files.list(pluginData.resolve("transfer-outbox"))) {
+            assertEquals(1, files.filter(p -> p.toString().endsWith(".filter")).count());
+        }
+        verifyRestartedFilterReturn(run, warmLog, command);
+        try (var files = Files.list(pluginData.resolve("transfer-outbox"))) {
+            assertEquals(0, files.filter(p -> p.toString().endsWith(".filter")).count());
+        }
         assertVoidFilterRows(storage);
         System.out.println("VOID_FILTER_RESTART_PASS");
         assertFalse(Files.exists(pluginData.resolve("lib")));
@@ -417,6 +436,30 @@ class PaperSmokeIT {
         try {
             await(log, "For help, type \"help\"", Duration.ofMinutes(3), server);
             await(log, SQLITE_READY, Duration.ofSeconds(5), server);
+        } finally {
+            stopServer(server);
+        }
+    }
+
+    private static void verifyRestartedFilterReturn(Path run, Path log, List<String> command) throws Exception {
+        Process server = start(run, log, command);
+        try {
+            await(log, "For help, type \"help\"", Duration.ofMinutes(3), server);
+            await(log, SQLITE_READY, Duration.ofSeconds(5), server);
+            await(log, "VOID_FILTER_RESTART_PASS", Duration.ofSeconds(5), server);
+            Path clientArgs = run.resolve("client.args");
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                String marker = attempt == 1 ? "VOID_FILTER_RETURN_ROOM_READY_PASS" : "VOID_FILTER_RETURN_JOIN_" + attempt + "_PASS";
+                Path clientLog = run.resolve("client-warm-" + attempt + ".log");
+                Process client = start(Files.createDirectory(run.resolve("client-warm-" + attempt)), clientLog,
+                    List.of(java(), "@" + clientArgs));
+                try {
+                    await(log, marker, Duration.ofSeconds(30), server, client);
+                    System.out.println(marker);
+                } finally {
+                    stop(client);
+                }
+            }
         } finally {
             stopServer(server);
         }

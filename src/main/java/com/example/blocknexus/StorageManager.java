@@ -3,6 +3,7 @@ package com.example.blocknexus;
 import com.example.blocknexus.NetworkedBins.Status;
 import com.example.blocknexus.NexusPlugin.AdminScope;
 import com.example.blocknexus.NexusTrackingManager.TrackingMode;
+import com.example.blocknexus.VoidFilterCustody.State;
 import org.bukkit.Material;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -57,6 +58,7 @@ public class StorageManager {
     private final NetworkedBins networkedBins;
     private final TransferOutbox transferOutbox;
     private final DurableTransfers transfers;
+    private final VoidFilterCustody filterCustody;
     private final Map<UsePool, DurableTransfers.Observation> reservedUses = new HashMap<>();
     // Accessed on the server thread. Hold these through cache publication, including uncertain commits.
     private final Set<UsePool> changingNetworks = new HashSet<>();
@@ -77,7 +79,6 @@ public class StorageManager {
     private final Map<UUID, PlayerFilter> trashFilterCache = new HashMap<>();
 
     private final Map<UUID, TrashFilterWrite> trashFilterWrites = new HashMap<>();
-    private final Map<UUID, List<ItemStack>> trashFilterReturns = new HashMap<>();
 
     private static final class PlayerFilter {
         private final Map<Integer, TrashFilterEntry> slots = new HashMap<>();
@@ -120,21 +121,28 @@ public class StorageManager {
             return isActive() && sample.isSimilar(item);
         }
     }
-    enum TrashFilterResult { COMMITTED, CANCELLED, CONFLICT, FAILED }
+    enum TrashFilterResult { COMMITTED, CANCELLED, CONFLICT, FAILED, UNCONFIRMED }
 
-    static final class TrashFilterWrite {
+    final class TrashFilterWrite {
         private enum Phase { PENDING, CANCELLED, COMMITTING }
 
         private final AtomicReference<Phase> phase = new AtomicReference<>(Phase.PENDING);
         private final CompletableFuture<TrashFilterResult> completion = new CompletableFuture<>();
+        private VoidFilterCustody.Entry custody;
 
         CompletableFuture<TrashFilterResult> completion() {
             return completion;
         }
 
+        UUID custodyId() {
+            return custody == null ? null : custody.id();
+        }
+
         // Cancellation and publication run on the server thread. Only the writer can claim commit.
         void cancel() {
-            if (phase.compareAndSet(Phase.PENDING, Phase.CANCELLED)) completion.complete(TrashFilterResult.CANCELLED);
+            if (phase.compareAndSet(Phase.PENDING, Phase.CANCELLED)) {
+                completion.complete(finishFilterCustody(custody, TrashFilterResult.CANCELLED));
+            }
         }
     }
 
@@ -149,6 +157,7 @@ public class StorageManager {
         this.transferOutbox = transferOutbox;
 
         try (Connection conn = database.openConnection()) {
+            filterCustody = transferOutbox.filterCustody();
             ensureSchema(conn, database);
             loadCache(conn);
             loadUpgradeCache(conn);
@@ -157,7 +166,7 @@ public class StorageManager {
             loadPreferenceCache(conn);
             loadTrashFilterCache(conn);
             networkedBins = new NetworkedBins(this, database);
-        } catch (SQLException e) {
+        } catch (SQLException | IOException e) {
             throw new IllegalStateException("Failed to initialize " + database.name() + " personal storage: " + e.getMessage(), e);
         }
 
@@ -245,6 +254,7 @@ public class StorageManager {
         }
         ensureLifetimePlayerTable(conn, database);
         ensureOverdraftNoticeTable(conn, database);
+        VoidFilterCustody.ensureSchema(conn, database);
         TransferPersistence.ensureSchema(conn, database.tableOptions());
     }
 
@@ -410,10 +420,6 @@ public class StorageManager {
 
     NetworkedBins.Bin networkBin(UUID uuid, String material) {
         return new NetworkedBins.Bin(sanitizeWorldGroupName(resolvePlayerWorldGroup(uuid)), resolveConfiguredStorageMode(), material);
-    }
-
-    long getBinTotal(UUID uuid, String material) {
-        return networkedBins.total(uuid, networkBin(uuid, material));
     }
 
     int getBinAmount(UUID uuid, String material) {
@@ -777,19 +783,43 @@ public class StorageManager {
     }
 
     boolean isTrashFilterWritePending(UUID player) {
-        return trashFilterWrites.containsKey(player);
+        return trashFilterWrites.containsKey(player) || filterCustody.blocksEdit(player);
     }
 
-    void keepTrashFilterReturn(UUID player, ItemStack item) {
-        trashFilterReturns.computeIfAbsent(player, id -> new ArrayList<>()).add(item);
+    boolean isTrashFilterRecoveryPending(UUID player) {
+        return !trashFilterWrites.containsKey(player) && filterCustody.blocksEdit(player);
     }
 
-    List<ItemStack> takeTrashFilterReturns(UUID player) {
-        List<ItemStack> returns = trashFilterReturns.remove(player);
-        return returns == null ? List.of() : returns;
+    List<VoidFilterCustody.Entry> trashFilterReturns(UUID player) {
+        return filterCustody.returns(player);
     }
 
-    TrashFilterWrite changeTrashFilter(UUID player, int slot, TrashFilterEntry expected, ItemStack sample, Executor main) {
+    VoidFilterCustody.Entry trashFilterReturn(UUID id) {
+        var entry = id == null ? null : filterCustody.entry(id);
+        return entry != null && entry.state() == State.RETURN ? entry : null;
+    }
+
+    ItemStack trashFilterReturnItem(VoidFilterCustody.Entry entry) {
+        var item = loadTrashFilterItem(Material.matchMaterial(entry.material()), entry.serialized());
+        if (item != null) item.setAmount(entry.amount());
+        return item;
+    }
+
+    int deliverTrashFilterReturn(VoidFilterCustody.Entry entry, IntUnaryOperator deliver) {
+        if (trashFilterReturn(entry.id()) != entry) return 0;
+        try {
+            filterCustody.save(entry.withState(State.DELIVERING));
+            int moved = deliver.applyAsInt(entry.amount());
+            filterCustody.finishDelivery(entry, moved);
+            return moved;
+        } catch (IOException | RuntimeException failure) {
+            warnFilterCustody(entry, failure);
+            return 0;
+        }
+    }
+
+    TrashFilterWrite changeTrashFilter(UUID player, int slot, TrashFilterEntry expected, ItemStack sample,
+                                       Runnable takeOffer, Executor main) {
         var write = new TrashFilterWrite();
         if (isTrashFilterWritePending(player) || getTrashFilterEntry(player, slot) != expected
             || (sample == null && expected == null)
@@ -821,11 +851,33 @@ public class StorageManager {
 
         var committedEntry = replacement;
         String storedSample = serialized;
+        ItemStack returning = sample == null ? expected.sample() : sample;
+        String custodySample = returning == null ? "" : sample != null ? serialized
+            : new String(expected.storedSample(), StandardCharsets.UTF_8);
+        write.custody = new VoidFilterCustody.Entry(UUID.randomUUID(), player, sample != null,
+            returning == null ? expected.materialName() : returning.getType().name(), custodySample,
+            returning == null ? 0 : returning.getAmount(), State.RESERVED);
+        try {
+            if (sample != null) {
+                filterCustody.save(write.custody.withState(State.TAKING_OFFER));
+                takeOffer.run();
+            }
+            filterCustody.save(write.custody);
+        } catch (IOException | RuntimeException failure) {
+            warnFilterCustody(write.custody, failure);
+            write.completion.complete(filterCustody.entry(write.custody.id()) == null
+                ? TrashFilterResult.FAILED : TrashFilterResult.UNCONFIRMED);
+            return write;
+        }
         trashFilterWrites.put(player, write);
         write.completion.thenRun(() -> trashFilterWrites.remove(player, write));
         try {
             databaseExecutor.execute(() -> {
-                TrashFilterResult result = persistTrashFilterChange(player, slot, expected, committedEntry, storedSample, write);
+                TrashFilterResult saved = persistTrashFilterChange(player, slot, expected, committedEntry, storedSample, write);
+                // Cancellation owns custody if it won before the writer could commit or report a failure.
+                write.phase.compareAndSet(TrashFilterWrite.Phase.PENDING, TrashFilterWrite.Phase.COMMITTING);
+                if (write.phase.get() == TrashFilterWrite.Phase.CANCELLED) return;
+                TrashFilterResult result = finishFilterCustody(write.custody, saved);
                 if (!write.completion.isDone()) {
                     try {
                         main.execute(() -> {
@@ -840,9 +892,27 @@ public class StorageManager {
                 }
             });
         } catch (RejectedExecutionException shutdown) {
-            write.completion.complete(TrashFilterResult.FAILED);
+            write.completion.complete(finishFilterCustody(write.custody, TrashFilterResult.FAILED));
         }
         return write;
+    }
+
+    private TrashFilterResult finishFilterCustody(VoidFilterCustody.Entry entry, TrashFilterResult result) {
+        if (result == TrashFilterResult.UNCONFIRMED) return result;
+        try {
+            filterCustody.finishEdit(entry, result == TrashFilterResult.COMMITTED);
+        } catch (IOException failure) {
+            warnFilterCustody(entry, failure);
+            // The SQL result is known. Keep the journal and block the next edit until recovery.
+        }
+        return result;
+    }
+
+    private void warnFilterCustody(VoidFilterCustody.Entry entry, Exception failure) {
+        var saved = filterCustody.entry(entry.id());
+        plugin.getLogger().warning("Void Filter custody could not advance for " + VoidFilterCustody.describe(saved == null ? entry : saved)
+            + ". " + (saved != null && VoidFilterCustody.unconfirmed(saved) ? "Reconcile with TransferRecovery. " : "")
+            + failure.getMessage());
     }
 
     private TrashFilterResult persistTrashFilterChange(UUID player, int slot, TrashFilterEntry expected,
@@ -860,6 +930,7 @@ public class StorageManager {
             sql = "UPDATE nexus_trash_filter SET material=?, item_stack=? WHERE uuid=? AND slot=?" + condition;
         }
 
+        var committing = write.custody.withState(State.COMMITTING);
         try {
             return databaseExecutor.query(conn -> {
                 if (!database.isRemote()) TransferPersistence.configureSqliteTransaction(conn);
@@ -885,12 +956,21 @@ public class StorageManager {
                     conn.rollback();
                     return TrashFilterResult.CANCELLED;
                 }
+                filterCustody.save(committing);
+                VoidFilterCustody.recordCommit(conn, database, committing);
                 conn.commit();
                 return TrashFilterResult.COMMITTED;
             });
-        } catch (SQLException | RuntimeException failure) {
+        } catch (Exception failure) {
             plugin.getLogger().warning("Database Void Filter write failed: " + failure.getMessage());
-            return TrashFilterResult.FAILED;
+            if (filterCustody.entry(committing.id()) != committing) return TrashFilterResult.FAILED;
+            try {
+                return databaseExecutor.query(conn -> VoidFilterCustody.wasCommitted(conn, database, committing))
+                    ? TrashFilterResult.COMMITTED : TrashFilterResult.FAILED;
+            } catch (SQLException | RuntimeException reconnection) {
+                warnFilterCustody(committing, reconnection);
+                return TrashFilterResult.UNCONFIRMED;
+            }
         }
     }
 
@@ -1290,22 +1370,6 @@ public class StorageManager {
             insertAdminAudit(conn, scope, target, edit.action() + "_SLOTS", null,
                 edit.layout().slots() - edit.layout().before().slots(), actor, timestamp);
         }
-    }
-
-    /** Records admin GUI node and slot edits. */
-    void logAdminAudit(AdminScope scope, UUID target, String action, String material, int delta,
-                       UUID actorUuid, String actorName) {
-        long timestamp = System.currentTimeMillis();
-        databaseExecutor.execute(() -> {
-            try {
-                databaseExecutor.update(conn -> {
-                    insertAdminAudit(conn, scope, target, action, material, delta,
-                        new AdminActor(actorUuid, actorName), timestamp);
-                });
-            } catch (SQLException e) {
-                plugin.getLogger().warning("Database admin audit insert failed: " + e.getMessage());
-            }
-        });
     }
 
     static void insertAdminAudit(Connection conn, AdminScope scope, UUID target, String action, String material,

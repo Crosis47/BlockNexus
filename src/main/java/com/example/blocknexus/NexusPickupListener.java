@@ -20,7 +20,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.UUID;
-import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 
 public class NexusPickupListener implements Listener {
     private final NexusPlugin plugin;
@@ -85,23 +85,44 @@ public class NexusPickupListener implements Listener {
     }
 
     @SuppressWarnings("deprecation")
-    private boolean permitsDirectDeposit(Player player, Item item, ItemStack original) {
+    private boolean permitsDirectDeposit(Player player, Item item, ItemStack original, int accepted) {
         var manager = plugin.getServer().getPluginManager();
-        // Ask both Bukkit hooks about taking the whole live drop. The Nexus may accept less.
-        // Keeping the real stack intact lets protection plugins identify it and retain their own changes.
-        var legacy = new PlayerPickupItemEvent(player, item, 0);
-        manager.callEvent(legacy);
-        if (legacy.isCancelled() || !sameDrop(player, item, original)) return false;
-
-        var pickup = new EntityPickupItemEvent(player, item, 0);
-        var previous = checkingPickup;
-        checkingPickup = pickup;
+        var storage = plugin.getStorageManager();
+        var bin = storage.networkBin(player.getUniqueId(), original.getType().name());
+        int remaining = original.getAmount() - accepted;
+        ItemStack presented = remaining == 0 ? original : withAmount(original, accepted);
+        // Match the native event amounts while keeping the same entity and its protection metadata.
+        if (remaining > 0) item.setItemStack(presented.clone());
+        boolean permitted = false;
         try {
-            manager.callEvent(pickup);
+            var legacy = new PlayerPickupItemEvent(player, item, remaining);
+            manager.callEvent(legacy);
+            if (legacy.isCancelled() || !sameDrop(player, item, presented)) return false;
+
+            var pickup = new EntityPickupItemEvent(player, item, remaining);
+            var previous = checkingPickup;
+            checkingPickup = pickup;
+            try {
+                manager.callEvent(pickup);
+            } finally {
+                checkingPickup = previous;
+            }
+            permitted = !pickup.isCancelled() && sameDrop(player, item, presented)
+                && actionFor(player, original) == Action.DEPOSIT
+                && bin.equals(storage.networkBin(player.getUniqueId(), original.getType().name()))
+                && plugin.getNexusAcceptedDepositAmount(player.getUniqueId(), original.getType(), accepted) == accepted;
+            return permitted;
         } finally {
-            checkingPickup = previous;
+            if (!permitted && remaining > 0 && item.isValid()) {
+                ItemStack current = item.getItemStack();
+                // Keep listener changes to the offered portion and put back the units that were never offered.
+                if (current.getType().isAir() || current.getAmount() <= 0) {
+                    item.setItemStack(withAmount(original, remaining));
+                } else {
+                    item.setItemStack(withAmount(current, Math.addExact(current.getAmount(), remaining)));
+                }
+            }
         }
-        return !pickup.isCancelled() && sameDrop(player, item, original) && actionFor(player, original) == Action.DEPOSIT;
     }
 
     private static boolean sameDrop(Player player, Item item, ItemStack original) {
@@ -123,27 +144,22 @@ public class NexusPickupListener implements Listener {
 
         boolean vanillaCouldPickUp = remaining < amount;
         boolean hasProtection = hasPickupProtection();
-        if (action == Action.VOID && (hasProtection || !vanillaCouldPickUp)) return;
-        if (action == Action.DEPOSIT) {
-            UUID id = player.getUniqueId();
-            if (plugin.getNexusAcceptedDepositAmount(id, stack.getType(), amount) == 0
-                && !(vanillaCouldPickUp && shouldCullOverflow(player, id))) return;
-            if (hasProtection && !permitsDirectDeposit(player, item, stack.clone())) {
-                event.setCancelled(true);
-                return;
-            }
-        }
-        IntConsumer takeGround = handled -> {
-            // Paper still holds the original stack for this attempt. Stop it before replacing that stack.
-            // Any remainder is eligible for vanilla's next collision.
+        // With room and Bukkit listeners, let the native pickup report what fits once and reconcile afterward.
+        if (vanillaCouldPickUp ? hasProtection : action == Action.VOID) return;
+        ItemStack original = stack.clone();
+        IntPredicate takeGround = handled -> {
+            // This runs only after transfer admission for a deposit. Paper still holds the original stack.
+            if (!sameDrop(player, item, original)) return false;
             event.setCancelled(true);
+            if (hasProtection && !permitsDirectDeposit(player, item, original, handled)) return false;
             if (handled == amount) item.remove();
-            else item.setItemStack(withAmount(stack, amount - handled));
+            else item.setItemStack(withAmount(original, amount - handled));
+            return true;
         };
         if (action == Action.VOID) {
-            takeGround.accept(amount);
-        } else if (deposit(player, item, stack.getType(), amount, vanillaCouldPickUp, takeGround) > 0) {
-            NexusSounds.playNexusPickup(player);
+            takeGround.test(amount);
+        } else {
+            deposit(player, item, stack.getType(), amount, vanillaCouldPickUp, takeGround);
         }
     }
 
@@ -160,8 +176,8 @@ public class NexusPickupListener implements Listener {
         if (stack.getAmount() <= 0 || stack.getType().isAir() || remaining < 0) return;
         Action action = actionFor(player, stack);
         if (action == Action.VANILLA) return;
-        // On Paper, vanilla gets the remainder and any deposits the direct transfer could not accept.
-        if (runsAfterAttemptListeners() && (action == Action.DEPOSIT || !hasPickupProtection())) return;
+        // Reconcile a native pickup if the direct route yielded to protection or a later attempt listener.
+        if (runsAfterAttemptListeners() && !hasPickupProtection()) return;
         if (action == Action.DEPOSIT && !shouldCullOverflow(player, player.getUniqueId())
             && plugin.getNexusAcceptedDepositAmount(player.getUniqueId(), stack.getType(), stack.getAmount()) == 0) {
             return;
@@ -201,32 +217,31 @@ public class NexusPickupListener implements Listener {
             return;
         }
 
-        deposit(player, item, pickup.stack().getType(), pickup.amount(), true,
-            handled -> consume(pickup, after, handled, ground));
+        deposit(player, item, pickup.stack().getType(), pickup.amount(), true, handled -> {
+            consume(pickup, after, handled, ground);
+            return true;
+        });
     }
 
-    private int deposit(Player player, Item item, Material material, int amount, boolean vanillaCouldPickUp,
-                         IntConsumer consume) {
+    private void deposit(Player player, Item item, Material material, int amount, boolean vanillaCouldPickUp,
+                         IntPredicate consume) {
         UUID uuid = player.getUniqueId();
         int requested = plugin.getNexusAcceptedDepositAmount(uuid, material, amount);
         boolean cullOverflow = vanillaCouldPickUp && shouldCullOverflow(player, uuid);
         int culled;
         int acceptedAmount = 0;
         if (requested == 0) {
-            if (!cullOverflow) return 0;
-            consume.accept(amount);
+            if (!cullOverflow || !consume.test(amount)) return;
             culled = amount;
         } else {
             var transfer = plugin.getStorageManager().transfer(uuid, material.name(), requested, -1,
-                "pickup " + item.getUniqueId() + " in " + item.getWorld().getName(), accepted -> {
-                    consume.accept(cullOverflow ? amount : accepted);
-                    return accepted;
-                });
+                "pickup " + item.getUniqueId() + " in " + item.getWorld().getName(),
+                accepted -> consume.test(cullOverflow ? amount : accepted) ? accepted : 0);
             acceptedAmount = transfer.accepted();
             culled = cullOverflow && acceptedAmount > 0 ? amount - acceptedAmount : 0;
         }
         if (culled > 0) plugin.showCullActionBar(player, material, culled);
-        return acceptedAmount;
+        if (acceptedAmount > 0) NexusSounds.playNexusPickup(player);
     }
 
     private static boolean canCollect(Player player, Item item) {

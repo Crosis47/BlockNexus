@@ -76,6 +76,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -87,6 +88,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
@@ -103,6 +105,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     private static final NamespacedKey PREVIEW = NamespacedKey.fromString("blocknexus:placement_preview");
     private static final NamespacedKey DEATH_DROP = NamespacedKey.fromString("blocknexus:placement_death_drop");
     private static final NamespacedKey IDENTITY = NamespacedKey.fromString("blocknexussmoke:identity");
+    private static final String DEFERRED_FILTER_SAMPLE = "deferred filter custody";
 
     private static final String UPGRADE_GROUP = "upgrade-craft-probe";
     private record CraftCase(String name, String gesture, String destination, boolean crafted, int sets) {}
@@ -120,6 +123,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     }
 
     private final List<Pickup> pickups = new ArrayList<>();
+    private final List<Pickup> legacyPickups = new ArrayList<>();
     private NexusPlugin nexus;
     private Player player;
     private InventoryView gestureMenu;
@@ -129,7 +133,6 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     private Item ground;
     private boolean vetoPickup;
     private boolean vetoLegacyPickup;
-    private int legacyPickupVetoes;
     private final NativePickupHooks nativePickupHooks = new NativePickupHooks();
     private Runnable afterPickupObservation;
     private enum DeathCase {
@@ -211,6 +214,10 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             return;
         }
         joins++;
+        if (Files.exists(Path.of("expect-void-filter-restart"))) {
+            checkDeferredFilterReturnOnJoin();
+            return;
+        }
         if (joins == 1) {
             later(20, "configuration transaction", () -> {
                 configurationChecks();
@@ -238,7 +245,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
 
     @EventHandler
     public void quit(PlayerQuitEvent event) {
-        if (joins != 1 || !event.getPlayer().equals(player)) return;
+        if (joins != 1 || !event.getPlayer().equals(player) || Files.exists(Path.of("expect-void-filter-restart"))) return;
         later(1, "offline admin scope", this::offlineAdminScope);
     }
 
@@ -674,7 +681,8 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             check(player.performCommand("nexus cull on") && storage.isCullOverflowEnabled(id), "cull fixture could not enable culling");
             arena = player.getLocation();
             pickup(62, () -> {
-                check(pickups.equals(List.of(new Pickup(11, 0, false))) && invCount(BLOCK) == 62
+                var nativePickup = List.of(new Pickup(2, 9, false));
+                check(pickups.equals(nativePickup) && legacyPickups.equals(nativePickup) && invCount(BLOCK) == 62
                     && !ground.isValid() && storage.getAmount(id, BLOCK.name()) == 11,
                     "muted cull changed a full-node pickup result");
                 ground = null;
@@ -2476,6 +2484,12 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     }
 
     private void failNextTransfer(Runnable action) throws Exception {
+        try (var blocker = blockNextTransfer()) {
+            action.run();
+        }
+    }
+
+    private AutoCloseable blockNextTransfer() throws Exception {
         var storage = nexus.getStorageManager();
         var outboxField = storage.getClass().getDeclaredField("transferOutbox");
         outboxField.setAccessible(true);
@@ -2488,12 +2502,10 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             .resolve("%020d-%s.intent".formatted(sequence.getLong(outbox) + 1, writer.get(outbox)));
         Files.createDirectory(path);
         Path blocker = Files.createFile(path.resolve("block"));
-        try {
-            action.run();
-        } finally {
+        return () -> {
             Files.delete(blocker);
             Files.delete(path);
-        }
+        };
     }
 
     private void bindingEditionChecks() throws ReflectiveOperationException {
@@ -3517,6 +3529,10 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             && server.stream().noneMatch(line -> line.contains(first.toString()) || line.contains(second.toString())),
             "unexpected server leaderboard " + server);
         getLogger().info("LONG_LEADERBOARD_COMMANDS_PASS");
+        player.getInventory().setItem(0, NexusItem.create());
+        player.getInventory().setItem(35, null);
+        nexus.getNexusGUI().openTrashFilterPanel(player);
+        later(2, "deferred Void Filter return", this::checkDeferredFilterReturn);
     }
 
     private List<String> admin(String command) {
@@ -3571,8 +3587,15 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         @EventHandler(priority = EventPriority.HIGHEST)
         public void vetoLegacy(PlayerPickupItemEvent event) {
             if (vetoLegacyPickup && event.getPlayer().equals(player) && event.getItem().equals(ground)) {
-                legacyPickupVetoes++;
                 event.setCancelled(true);
+            }
+        }
+
+        @SuppressWarnings("deprecation")
+        @EventHandler(priority = EventPriority.MONITOR)
+        public void observeLegacy(PlayerPickupItemEvent event) {
+            if (event.getPlayer().equals(player) && event.getItem().equals(ground)) {
+                legacyPickups.add(new Pickup(event.getItem().getItemStack().getAmount(), event.getRemaining(), event.isCancelled()));
             }
         }
     }
@@ -3803,12 +3826,18 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         }));
     }
 
-    private enum PickupGate { NONE, PERMISSION, ATTEMPT, DELAY, OWNER, LEGACY_VETO, ENTITY_VETO }
+    private enum PickupGate { NONE, UNPROTECTED, PERMISSION, ATTEMPT, LATE_ATTEMPT, DELAY, OWNER, LEGACY_VETO, ENTITY_VETO, MUTATION }
+    private static final class LateAttemptListener implements Listener {}
 
     private record DirectPickup(String label, ItemStack drop, int inventory, int cap, int stored, int carried,
-                                int ground, PickupGate gate) {
+                                int ground, PickupGate gate, List<Pickup> callbacks) {
+        DirectPickup(String label, int inventory, int cap, int stored, int carried, int ground,
+                     PickupGate gate, Pickup... callbacks) {
+            this(label, new ItemStack(BLOCK, 11), inventory, cap, stored, carried, ground, gate, List.of(callbacks));
+        }
+
         DirectPickup(String label, int inventory, int cap, int stored, int carried, int ground) {
-            this(label, new ItemStack(BLOCK, 11), inventory, cap, stored, carried, ground, PickupGate.NONE);
+            this(label, inventory, cap, stored, carried, ground, PickupGate.NONE);
         }
     }
 
@@ -3817,6 +3846,9 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         private final UUID owner = player.getUniqueId();
         private final int originalCap = nexus.getConfig().getInt("nexus.blocks-per-bin");
         private final PermissionAttachment permission = player.addAttachment(PaperSmokeProbe.this);
+        private final Listener lateAttemptListener = new LateAttemptListener();
+        private Class<? extends PlayerEvent> attemptType;
+        private boolean pickupHooksRegistered = true;
         private int attempts;
         private int firstRemaining;
         private int maxSlotAmount;
@@ -3829,32 +3861,48 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
 
         void begin(Runnable done) {
             observeDirectPickup();
+            var storage = nexus.getStorageManager();
+            boolean originalSounds = storage.isSoundEffectsEnabled(owner);
+            storage.setSoundEffectsEnabled(owner, true);
 
             var modified = new ItemStack(BLOCK, 11);
             var meta = modified.getItemMeta();
             meta.setDisplayName("Marked smoke block");
             modified.setItemMeta(meta);
+            var full = new Pickup(11, 0, false);
+            var partial = new Pickup(2, 9, false);
+            var directPartial = new Pickup(5, 6, false);
+            var vetoedPartial = new Pickup(5, 6, true);
             runCases(List.of(
-                new DirectPickup("full Nexus acceptance with room", 0, 11, 11, 0, 0),
-                new DirectPickup("full Nexus acceptance with partial room", 62, 11, 11, 62, 0),
-                new DirectPickup("full Nexus acceptance with zero room", 64, 11, 11, 64, 0),
-                new DirectPickup("partial Nexus acceptance and full vanilla remainder", 0, 5, 5, 6, 0),
-                new DirectPickup("partial Nexus acceptance and partial vanilla remainder", 62, 5, 5, 64, 4),
-                new DirectPickup("partial Nexus acceptance and zero vanilla room", 64, 5, 5, 64, 6),
-                new DirectPickup("disabled auto-pickup", new ItemStack(BLOCK, 11), 0, 11, 0, 11, 0, PickupGate.PERMISSION),
-                new DirectPickup("ineligible block metadata", modified, 0, 11, 0, 11, 0, PickupGate.NONE),
-                new DirectPickup("attempt veto", new ItemStack(BLOCK, 11), 62, 11, 0, 62, 11, PickupGate.ATTEMPT),
-                new DirectPickup("pickup delay", new ItemStack(BLOCK, 11), 0, 11, 0, 0, 11, PickupGate.DELAY),
-                new DirectPickup("different owner", new ItemStack(BLOCK, 11), 0, 11, 0, 0, 11, PickupGate.OWNER),
-                new DirectPickup("legacy pickup veto with no room", new ItemStack(BLOCK, 11), 64, 11, 0, 64, 11, PickupGate.LEGACY_VETO),
-                new DirectPickup("entity pickup veto with no room", new ItemStack(BLOCK, 11), 64, 11, 0, 64, 11, PickupGate.ENTITY_VETO),
-                new DirectPickup("Void Filter with room", new ItemStack(Material.FEATHER, 3), 0, 11, 0, 0, 0, PickupGate.NONE),
-                new DirectPickup("Void Filter with zero room", new ItemStack(Material.FEATHER, 3), 64, 11, 0, 0, 3, PickupGate.NONE)
+                new DirectPickup("protected full fit", 0, 11, 11, 0, 0, PickupGate.NONE, full),
+                new DirectPickup("protected partial fit", 62, 11, 11, 62, 0, PickupGate.NONE, partial),
+                new DirectPickup("protected zero fit", 64, 11, 11, 64, 0, PickupGate.NONE, full),
+                new DirectPickup("protected capped full fit", 0, 5, 5, 6, 0, PickupGate.NONE, full),
+                new DirectPickup("protected capped partial fit", 62, 5, 5, 64, 4, PickupGate.NONE, partial, new Pickup(2, 4, false)),
+                new DirectPickup("protected capped zero fit", 64, 5, 5, 64, 6, PickupGate.NONE, directPartial),
+                new DirectPickup("disabled auto-pickup", 0, 11, 0, 11, 0, PickupGate.PERMISSION, full),
+                new DirectPickup("ineligible block metadata", modified, 0, 11, 0, 11, 0, PickupGate.NONE, List.of(full)),
+                new DirectPickup("attempt veto", 62, 11, 0, 62, 11, PickupGate.ATTEMPT),
+                new DirectPickup("late attempt veto", 62, 11, 0, 62, 11, PickupGate.LATE_ATTEMPT),
+                new DirectPickup("pickup delay", 0, 11, 0, 0, 11, PickupGate.DELAY),
+                new DirectPickup("different owner", 0, 11, 0, 0, 11, PickupGate.OWNER, full),
+                new DirectPickup("legacy pickup veto with no room", 64, 5, 0, 64, 11, PickupGate.LEGACY_VETO, vetoedPartial),
+                new DirectPickup("entity pickup veto with no room", 64, 5, 0, 64, 11, PickupGate.ENTITY_VETO, vetoedPartial),
+                new DirectPickup("mutated zero-fit drop", 64, 5, 0, 64, 11, PickupGate.MUTATION, directPartial),
+                new DirectPickup("direct full fit", 0, 11, 11, 0, 0, PickupGate.UNPROTECTED),
+                new DirectPickup("direct partial fit", 62, 11, 11, 62, 0, PickupGate.UNPROTECTED),
+                new DirectPickup("direct zero fit", 64, 11, 11, 64, 0, PickupGate.UNPROTECTED),
+                new DirectPickup("direct capped full fit", 0, 5, 5, 6, 0, PickupGate.UNPROTECTED),
+                new DirectPickup("Void Filter with room", new ItemStack(Material.FEATHER, 3), 0, 11, 0, 0, 0,
+                    PickupGate.UNPROTECTED, List.of()),
+                new DirectPickup("Void Filter with zero room", new ItemStack(Material.FEATHER, 3), 64, 11, 0, 0, 3,
+                    PickupGate.UNPROTECTED, List.of())
             ).iterator(), () -> {
-                Bukkit.getPluginManager().registerEvents(nativePickupHooks, PaperSmokeProbe.this);
+                setPickupHooksRegistered(true);
                 failedTransfer(() -> dirtPlacement(() -> {
                     HandlerList.unregisterAll(this);
                     permission.remove();
+                    storage.setSoundEffectsEnabled(owner, originalSounds);
                     updateConfig(Map.of("nexus.blocks-per-bin", originalCap));
                     getLogger().info("PICKUP_PARTIAL_PASS");
                     getLogger().info("PICKUP_NO_FIT_PASS");
@@ -3868,11 +3916,11 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         private void observeDirectPickup() {
             try {
                 var manager = Bukkit.getPluginManager();
-                var attempt = Class.forName("org.bukkit.event.player.PlayerAttemptPickupItemEvent")
+                attemptType = Class.forName("org.bukkit.event.player.PlayerAttemptPickupItemEvent")
                     .asSubclass(PlayerEvent.class);
-                var getItem = attempt.getMethod("getItem");
-                var getRemaining = attempt.getMethod("getRemaining");
-                manager.registerEvent(attempt, this, EventPriority.HIGHEST, (listener, event) -> {
+                var getItem = attemptType.getMethod("getItem");
+                var getRemaining = attemptType.getMethod("getRemaining");
+                manager.registerEvent(attemptType, this, EventPriority.HIGHEST, (listener, event) -> {
                     try {
                         if (((PlayerEvent) event).getPlayer().equals(player) && getItem.invoke(event).equals(ground)) {
                             if (attempts++ == 0) firstRemaining = (int) getRemaining.invoke(event);
@@ -3908,8 +3956,12 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             gate = test.gate();
             vetoLegacyPickup = gate == PickupGate.LEGACY_VETO;
             vetoPickup = gate == PickupGate.ENTITY_VETO;
-            legacyPickupVetoes = 0;
-            if (test.drop().getType() == Material.FEATHER) HandlerList.unregisterAll(nativePickupHooks);
+            setPickupHooksRegistered(gate != PickupGate.UNPROTECTED);
+            if (gate == PickupGate.LATE_ATTEMPT) {
+                Bukkit.getPluginManager().registerEvent(attemptType, lateAttemptListener, EventPriority.MONITOR, (listener, event) -> {
+                    if (((PlayerEvent) event).getPlayer().equals(player)) ((Cancellable) event).setCancelled(true);
+                }, PaperSmokeProbe.this, true);
+            }
             if (nexus.getConfig().getInt("nexus.blocks-per-bin") != test.cap()) {
                 updateConfig(Map.of("nexus.blocks-per-bin", test.cap()));
             }
@@ -3919,8 +3971,18 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             watched = test.drop().getType();
             maxSlotAmount = watched == BLOCK ? test.inventory() : 0;
             attempts = 0;
+            player.sendMessage("Nexus pickup sound " + test.label());
             spawnPickup(test.inventory(), test.drop(), gate == PickupGate.DELAY ? 100 : 0,
                 gate == PickupGate.OWNER ? UUID.randomUUID() : owner);
+            if (gate == PickupGate.MUTATION) {
+                afterPickupObservation = () -> {
+                    var changed = ground.getItemStack();
+                    var meta = changed.getItemMeta();
+                    meta.setDisplayName("Changed by the pickup listener");
+                    changed.setItemMeta(meta);
+                    ground.setItemStack(changed);
+                };
+            }
             later(12, test.label(), () -> {
                 check(gate == PickupGate.DELAY ? attempts == 0 : attempts > 0,
                     test.label() + " produced unexpected native attempts " + attempts);
@@ -3928,31 +3990,88 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                 check(gate == PickupGate.DELAY || firstRemaining == Math.max(0, test.drop().getAmount() - fit),
                     test.label() + " did not start with the expected native fit, remaining " + firstRemaining);
                 assertTotals(test, before);
-                if (gate == PickupGate.LEGACY_VETO) {
-                    check(legacyPickupVetoes > 0 && pickups.isEmpty(), "legacy veto was bypassed or dispatched out of order");
+                assertCallbacks(test);
+                if (gate == PickupGate.UNPROTECTED) {
+                    check(maxSlotAmount <= test.carried(), test.label() + " temporarily inserted directly handled items");
                 }
-                if (gate == PickupGate.ENTITY_VETO) {
-                    check(!pickups.isEmpty() && pickups.stream().allMatch(p -> p.equals(new Pickup(11, 0, true))),
-                        "entity protection did not receive or veto the full ground drop: " + pickups);
+                if (gate == PickupGate.MUTATION) {
+                    check(ground.getItemStack().getItemMeta().getDisplayName().equals("Changed by the pickup listener"),
+                        "direct pickup lost the listener's metadata change");
                 }
+                HandlerList.unregisterAll(lateAttemptListener);
                 runCases(cases, done);
             });
+        }
+
+        private void setPickupHooksRegistered(boolean registered) {
+            if (pickupHooksRegistered == registered) return;
+            if (registered) Bukkit.getPluginManager().registerEvents(nativePickupHooks, PaperSmokeProbe.this);
+            else HandlerList.unregisterAll(nativePickupHooks);
+            pickupHooksRegistered = registered;
+        }
+
+        private void assertCallbacks(DirectPickup test) {
+            List<Pickup> expected = test.callbacks();
+            if (gate == PickupGate.LEGACY_VETO) {
+                check(!legacyPickups.isEmpty() && legacyPickups.stream().allMatch(expected.getFirst()::equals) && pickups.isEmpty(),
+                    "wrong legacy veto amount or a veto reached the entity callback: " + legacyPickups + "/" + pickups);
+            } else if (gate == PickupGate.ENTITY_VETO) {
+                var allowed = new Pickup(5, 6, false);
+                check(!pickups.isEmpty() && pickups.stream().allMatch(expected.getFirst()::equals)
+                    && legacyPickups.size() == pickups.size() && legacyPickups.stream().allMatch(allowed::equals),
+                    "wrong entity veto amount or cancellation state: " + legacyPickups + "/" + pickups);
+            } else if (gate == PickupGate.OWNER) {
+                // Paper fires its native callbacks before checking the drop's owner.
+                check(!pickups.isEmpty() && legacyPickups.equals(pickups) && pickups.stream().allMatch(expected.getFirst()::equals),
+                    "other owner's item received unexpected callbacks: " + legacyPickups + "/" + pickups);
+            } else {
+                check(pickups.equals(expected) && legacyPickups.equals(expected),
+                    test.label() + " reported unexpected pickup callbacks: " + legacyPickups + "/" + pickups);
+            }
         }
 
         private void assertTotals(DirectPickup test, long before) {
             int groundAmount = ground.isValid() ? ground.getItemStack().getAmount() : 0;
             check(groundAmount == test.ground() && invCount(test.drop().getType()) == test.carried(),
                 test.label() + " changed inventory or ground amounts: " + invCount(test.drop().getType()) + "/" + groundAmount);
-            check(maxSlotAmount <= test.carried(), test.label() + " temporarily inserted directly handled items");
             check(nexus.getStorageManager().getAmount(TrackingMode.PLAYER, group, owner, BLOCK.name()) == test.stored(),
                 test.label() + " credited the wrong quantity");
             check(lifetime() == before + test.stored(), test.label() + " charged lifetime more than once");
         }
 
         private void failedTransfer(Runnable done) {
+            player.sendMessage("Nexus pickup sound failed with vanilla room");
+            resetLedger();
+            long before = lifetime();
+            watched = BLOCK;
+            spawnPickup(0, new ItemStack(BLOCK, 11), 0, owner);
+            try {
+                var blocker = blockNextTransfer();
+                try {
+                    touchGround();
+                    later(3, "native pickup after failed Nexus admission", () -> {
+                        try (blocker) {
+                            assertTotals(new DirectPickup("failed admission with room", 0, 11, 0, 11, 0), before);
+                            var nativePickup = List.of(new Pickup(11, 0, false));
+                            check(legacyPickups.equals(nativePickup) && pickups.equals(nativePickup),
+                                "failed admission announced extra pickups: " + legacyPickups + "/" + pickups);
+                        } catch (Exception failure) {
+                            throw new IllegalStateException("Could not end the native pickup admission fixture", failure);
+                        }
+                        getLogger().info("PICKUP_NATIVE_ADMISSION_FAILURE_PASS");
+                        failedDirectTransfer(done);
+                    });
+                } catch (RuntimeException failure) {
+                    blocker.close();
+                    throw failure;
+                }
+            } catch (Exception failure) {
+                throw new IllegalStateException("Could not inject a failed native pickup transfer", failure);
+            }
+        }
+
+        private void failedDirectTransfer(Runnable done) {
             var storage = nexus.getStorageManager();
-            boolean originalSounds = storage.isSoundEffectsEnabled(owner);
-            storage.setSoundEffectsEnabled(owner, true);
             player.sendMessage("Nexus pickup sound failed");
             resetLedger();
             long before = lifetime();
@@ -3965,9 +4084,13 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                 throw new IllegalStateException("Could not inject a failed pickup transfer", failure);
             }
             assertTotals(new DirectPickup("rejected journal write", 64, 11, 0, 64, 11), before);
+            check(legacyPickups.isEmpty() && pickups.isEmpty(), "a rejected direct deposit announced a pickup");
             player.sendMessage("Nexus pickup sound retry");
             later(12, "native retry after failed storage", () -> {
                 assertTotals(new DirectPickup("retry after failure", 64, 11, 11, 64, 0), before);
+                var directPickup = List.of(new Pickup(11, 0, false));
+                check(legacyPickups.equals(directPickup) && pickups.equals(directPickup),
+                    "successful retry reported unexpected callback amounts");
                 player.sendMessage("Nexus pickup sound muted");
                 storage.setSoundEffectsEnabled(owner, false);
                 resetLedger();
@@ -3975,7 +4098,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                 later(12, "muted Nexus pickup", () -> {
                     assertTotals(new DirectPickup("muted pickup", 64, 11, 11, 64, 0), before + 11);
                     player.sendMessage("Nexus pickup sound end");
-                    storage.setSoundEffectsEnabled(owner, originalSounds);
+                    storage.setSoundEffectsEnabled(owner, true);
                     done.run();
                 });
             });
@@ -4328,6 +4451,93 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         });
     }
 
+    private void checkDeferredFilterReturn() {
+        var view = player.getOpenInventory();
+        var sample = voidFilterSample(DEFERRED_FILTER_SAMPLE, 1);
+        var writer = (ExecutorService) networkCall(nexus.getStorageManager(), "databaseWriter", new Class<?>[0]);
+        AtomicBoolean lostOfferAck = new AtomicBoolean();
+        awaitFixtureWriter(writer, () -> dropFilterCommitAcknowledgement(writer, lostOfferAck));
+        view.setCursor(sample.clone());
+        check(menuClick(view, 9, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false), "offer escaped the filter");
+        awaitVoidFilterWrite(80, () -> {
+            check(lostOfferAck.get() && voidFilterMatches(sample) && countSimilar(sample) == 0
+                && (view.getCursor() == null || view.getCursor().getType().isAir()),
+                "lost offer acknowledgement refunded an already committed sample");
+
+            AtomicBoolean lostClearAck = new AtomicBoolean();
+            awaitFixtureWriter(writer, () -> dropFilterCommitAcknowledgement(writer, lostClearAck));
+            check(menuClick(view, 9, ClickType.LEFT, InventoryAction.PICKUP_ALL, false), "clear escaped the filter");
+            // Reproduce the interval after the writer completes but before the GUI callback runs.
+            awaitFixtureWriter(writer, () -> {});
+            var inventory = player.getInventory();
+            for (int i = 1; i < inventory.getStorageContents().length; i++) {
+                inventory.setItem(i, new ItemStack(Material.PAPER, 64));
+            }
+            awaitVoidFilterWrite(80, () -> {
+                check(lostClearAck.get() && !voidFilterMatches(sample) && view.getTopInventory().getItem(9) == null
+                    && countSimilar(sample) == 0 && pendingFilterReturnCount() == 1,
+                    "clear with a lost acknowledgement did not retain the undelivered sample");
+                getLogger().info("VOID_FILTER_LOST_COMMIT_ACK_PASS");
+                getLogger().info("VOID_FILTER_DEFERRED_RETURN_PASS");
+            });
+        });
+    }
+
+    private void checkDeferredFilterReturnOnJoin() {
+        run("Void Filter return after restart, join " + joins, () -> {
+            ItemStack sample = voidFilterSample(DEFERRED_FILTER_SAMPLE, 1);
+            if (joins == 1) {
+                check(player.getInventory().firstEmpty() == -1 && countSimilar(sample) == 0
+                    && pendingFilterReturnCount() == 1, "full inventory stranded or duplicated the sample on restart");
+                player.getInventory().setItem(35, null);
+                getLogger().info("VOID_FILTER_RETURN_ROOM_READY_PASS");
+                return;
+            }
+            check(countSimilar(sample) == 1 && pendingFilterReturnCount() == 0 && !voidFilterMatches(sample),
+                "reconnection did not deliver exactly one copy of the saved sample");
+            getLogger().info("VOID_FILTER_RETURN_JOIN_" + joins + "_PASS");
+        });
+    }
+
+    private int pendingFilterReturnCount() {
+        return ((List<?>) networkCall(nexus.getStorageManager(), "trashFilterReturns",
+            new Class<?>[]{UUID.class}, player.getUniqueId())).size();
+    }
+
+    private static void awaitFixtureWriter(ExecutorService writer, Runnable task) {
+        try {
+            writer.submit(task).get(5, TimeUnit.SECONDS);
+        } catch (Exception failure) {
+            throw new IllegalStateException("Void Filter writer fixture did not finish", failure);
+        }
+    }
+
+    private static void dropFilterCommitAcknowledgement(ExecutorService writer, AtomicBoolean acknowledged) {
+        try {
+            var sessionField = writer.getClass().getDeclaredField("session");
+            sessionField.setAccessible(true);
+            var session = sessionField.get(writer);
+            var connectionField = session.getClass().getDeclaredField("connection");
+            connectionField.setAccessible(true);
+            var real = (Connection) connectionField.get(session);
+            var proxy = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+                (ignored, method, args) -> {
+                    try {
+                        Object result = method.invoke(real, args);
+                        if (method.getName().equals("commit") && acknowledged.compareAndSet(false, true)) {
+                            throw new SQLException("injected lost Void Filter commit acknowledgement");
+                        }
+                        return result;
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+            connectionField.set(session, proxy);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Could not inject a Void Filter commit acknowledgement failure", failure);
+        }
+    }
+
     private void runVoidFilterSql(List<String> statements, Runnable complete) {
         ExecutorService writer = (ExecutorService) networkCall(nexus.getStorageManager(), "databaseWriter", new Class<?>[0]);
         writer.execute(() -> {
@@ -4430,6 +4640,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     private void spawnPickup(int inventoryAmount, ItemStack stack, int delay, UUID owner) {
         if (ground != null) ground.remove();
         pickups.clear();
+        legacyPickups.clear();
         var inventory = player.getInventory();
         for (int slot = 0; slot < inventory.getStorageContents().length; slot++) {
             inventory.setItem(slot, new ItemStack(Material.PAPER, 64));

@@ -150,7 +150,7 @@ If a player has a Nexus and the `blocknexus.autodeposit` permission, picked-up t
 
 In Creative, the Nexus voids those pickups just like the Void Filter. They do not count toward storage or deposit totals.
 
-On Paper 26.3, eligible blocks can go directly into the Nexus even with a full inventory, including while holding the Nexus in placement mode. Block Nexus checks pickup permissions and honors plugin vetoes on the ground drop. Vanilla handles any remainder on a subsequent pickup attempt. If the attempt event is unavailable or another handler can still veto the attempt after Block Nexus runs, the existing pickup flow applies. The Void Filter, Creative voiding, and overflow culling still require room for at least one item from the stack.
+On Paper 26.3, eligible blocks can go directly into the Nexus even with a full inventory, including while holding the Nexus in placement mode. When another plugin listens for Bukkit pickups and at least one item fits, Minecraft handles the pickup first so listeners see the native amounts and can veto it. Block Nexus checks the result on the next tick and deposits eligible blocks. With a full inventory, Bukkit pickup listeners see only the amount reserved for direct deposit and can still veto it. If the attempt event is unavailable or a later attempt listener can still veto it, Block Nexus uses the native pickup flow. The Void Filter, Creative voiding, and overflow culling require room for at least one item from the stack.
 
 - In player mode, the material must already be bound to one of that player's Nodes.
 - In server mode, the material must be listed in `tracking.server-bins.materials`.
@@ -159,6 +159,8 @@ On Paper 26.3, eligible blocks can go directly into the Nexus even with a full i
 ## Void Filter
 
 Open **Void Filter** from the Nexus footer and offer one item in an empty slot. Pickups must match the saved sample's item type and data, including names, damage, enchantments, and custom data. Stack size can differ. An extra offer that matches a saved sample voids one item per click. Click an active entry with an empty cursor to get its saved sample back and remove the entry. The entry stays active if the full sample cannot fit in your inventory.
+
+If your inventory fills or you disconnect after the clear commits, Block Nexus keeps the sample for you across restarts. Make room and reopen the filter or reconnect to collect it. Interrupted offers are returned if the edit did not commit.
 
 Your filter is shared across every world group that allows it. Editing and pickup filtering require `blocknexus.use`, `blocknexus.void-filter`, the global `nexus.void-filter.enabled` setting, and the current group's `allow.use` and `allow.void-filter` settings. The Void Filter setting defaults to enabled globally and in each group.
 
@@ -334,6 +336,8 @@ java -cp plugins/BlockNexus-1.0.0.jar com.example.blocknexus.TransferRecovery pl
 
 Back up the player and world data, the active database, and the outbox. Compare the listed operation with the surviving inventory or world state. To resolve an intent, run the same command with its filename and the number of items that actually moved. For an effect that never happened, use `0`. Start the server on the original storage settings to replay the result. A hard stop can also roll back Minecraft world or player saves independently of the SQL ledger. Restore those data sources together when recovering from a server backup.
 
+The same command lists unconfirmed Void Filter handoffs as `.filter` records. For `TAKING_OFFER`, report how many items left the cursor. For `DELIVERING`, report how many items reached the player. Block Nexus keeps any amount still owed for collection. Unconfirmed handoffs pause that player's filter edits until reconciled. An edit with an uncertain SQL result is checked against the original database during restart, before switching storage or applying a scheduled reset.
+
 ### MySQL
 
 Block Nexus uses the MySQL Connector/J driver supplied by the Minecraft server. Set these options in `plugins/BlockNexus/config.yml` and restart the server. The default TLS mode, `VERIFY_IDENTITY`, checks the certificate and hostname using the Java trust store.
@@ -401,7 +405,7 @@ Network membership and deposit and withdrawal totals are stored alongside the in
 2. Run `/nexusadmin reset-database confirm` from the console or with `blocknexus.admin.reset-database`.
 3. Restart the Minecraft server using the same storage settings. Use `/nexusadmin reset-database cancel` before restarting to cancel.
 
-The reset clears block quantities in all tracking modes and world groups, Node assignments and networks, upgrades, player preferences and Void Filters, lifetime leaderboard totals, admin audit history, and Ender Chest shortcut unlocks. Players can unlock the shortcut again by crafting an Ender Chest. Their Ender Chest contents are kept. The reset applies to the active Block Nexus database. Your plugin configuration, world-group definitions, and Minecraft world and player files are kept. A reset starts a new dataset. If you later switch to a previously used backend, configure a fresh database there.
+The reset clears block quantities in all tracking modes and world groups, Node assignments and networks, upgrades, player preferences and Void Filters, lifetime leaderboard totals, admin audit history, and Ender Chest shortcut unlocks. Samples already awaiting return are kept. Players can unlock the shortcut again by crafting an Ender Chest. Their Ender Chest contents are kept. The reset applies to the active Block Nexus database. Your plugin configuration, world-group definitions, and Minecraft world and player files are kept. A reset starts a new dataset. If you later switch to a previously used backend, configure a fresh database there.
 
 New databases omit the retired shared-storage archive tables. Older databases keep any existing archive tables until an administrator runs a confirmed reset. On MySQL or MariaDB, the reset needs `DROP` privileges on those retired tables if they are present.
 

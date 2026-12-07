@@ -19,6 +19,49 @@ class StorageMigrationTest {
     Path folder;
 
     @Test
+    void resetReconcilesFilterCustodyBeforeClearingReceipts() throws Exception {
+        var plugin = StorageTestFixture.plugin(folder, new YamlConfiguration());
+        var database = new StorageDatabase(plugin);
+        Path outboxPath = folder.resolve("transfers");
+        var outbox = new TransferOutbox(outboxPath);
+        StorageMigration.prepare(plugin, database, outbox);
+
+        var custody = outbox.filterCustody();
+        var cleared = filterEdit(false, VoidFilterCustody.State.COMMITTING);
+        var offered = filterEdit(true, VoidFilterCustody.State.COMMITTING);
+        var interrupted = filterEdit(true, VoidFilterCustody.State.RESERVED);
+        var rolledBack = filterEdit(true, VoidFilterCustody.State.COMMITTING);
+        var ambiguous = filterEdit(false, VoidFilterCustody.State.DELIVERING);
+        for (var entry : java.util.List.of(cleared, offered, interrupted, rolledBack, ambiguous)) custody.save(entry);
+        try (var connection = database.openConnection()) {
+            VoidFilterCustody.recordCommit(connection, database, cleared);
+            VoidFilterCustody.recordCommit(connection, database, offered);
+        }
+
+        assertTrue(StorageMigration.scheduleReset(plugin, database, true));
+        var restarted = new TransferOutbox(outboxPath);
+        assertNotNull(StorageMigration.prepare(plugin, database, restarted));
+        var recovered = restarted.filterCustody();
+        for (var entry : java.util.List.of(cleared, interrupted, rolledBack)) {
+            assertEquals(java.util.List.of(entry.withState(VoidFilterCustody.State.RETURN)), recovered.returns(entry.player()));
+        }
+        assertNull(recovered.entry(offered.id()));
+        assertEquals(ambiguous, recovered.entry(ambiguous.id()));
+        assertTrue(recovered.returns(ambiguous.player()).isEmpty());
+        recovered.resolve(ambiguous.id() + ".filter", 1);
+        assertEquals(1, recovered.returns(ambiguous.player()).getFirst().amount());
+        assertEquals(ambiguous.serialized(), recovered.returns(ambiguous.player()).getFirst().serialized());
+        try (var connection = database.openConnection()) {
+            assertEquals(0, scalar(connection, "SELECT COUNT(*) FROM " + VoidFilterCustody.RECEIPTS));
+        }
+    }
+
+    private static VoidFilterCustody.Entry filterEdit(boolean offer, VoidFilterCustody.State state) {
+        return new VoidFilterCustody.Entry(UUID.randomUUID(), UUID.randomUUID(), offer, "STONE",
+            "test sample payload", offer ? 1 : 2, state);
+    }
+
+    @Test
     void restartRecoversCommittedAndPendingEntriesOnceAndRetainsTheDataset() throws Exception {
         var config = new YamlConfiguration();
         var firstPlugin = StorageTestFixture.plugin(folder, config);

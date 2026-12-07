@@ -29,6 +29,7 @@ final class StorageMigration {
         new Table("nexus_network_members", "network_id, player_uuid, world_group, mode, material, active, deposited, withdrawn"),
         new Table("nexus_player_settings", "uuid, cull_overflow, sound_enabled, trash_filter_enabled"),
         new Table("nexus_trash_filter", "uuid, slot, material, item_stack"),
+        new Table(VoidFilterCustody.RECEIPTS, "uuid, edit_id"),
         new Table("nexus_admin_audit", "id, ts, actor_uuid, actor_name, target_uuid, action, material, delta, world_group, mode"),
         new Table(StorageManager.PLAYER_LIFETIME_TABLE, "uuid, amount"),
         new Table(StorageManager.OVERDRAFT_NOTICE_TABLE, "id, player_uuid, departed_uuid, material, amount")
@@ -103,6 +104,7 @@ final class StorageMigration {
         Path stateFile = plugin.getDataFolder().toPath().resolve(STATE_FILE);
         ActiveStorage active = ActiveStorage.read(stateFile);
         recoverTransfers(plugin, active, destination, outbox);
+        recoverFilterCustody(plugin, active, destination, outbox.filterCustody());
         if (active == null) {
             try (Connection conn = destination.openConnection()) {
                 createDatasetTable(conn, destination);
@@ -168,6 +170,28 @@ final class StorageMigration {
         });
     }
 
+    private static void recoverFilterCustody(JavaPlugin plugin, ActiveStorage active, StorageDatabase destination,
+                                             VoidFilterCustody custody) throws IOException, SQLException {
+        for (var entry : custody.entries()) {
+            if (entry.state() == VoidFilterCustody.State.RESERVED) {
+                custody.finishEdit(entry, false);
+            } else if (entry.state() == VoidFilterCustody.State.COMMITTING) {
+                if (active == null) throw new IOException("Pending Void Filter edits require their original storage-state.yml.");
+                StorageDatabase original = active.matches(destination) ? destination : new StorageDatabase(plugin, active.type());
+                if (!active.matches(original)) {
+                    throw new IOException("Restore the previous database settings to recover pending Void Filter edits.");
+                }
+                try (Connection connection = original.openExistingConnection()) {
+                    requireDataset(connection, active.dataset(), "Void Filter custody");
+                    custody.finishEdit(entry, VoidFilterCustody.wasCommitted(connection, original, entry));
+                }
+            } else if (VoidFilterCustody.unconfirmed(entry)) {
+                plugin.getLogger().warning("Reconcile unconfirmed Void Filter custody with TransferRecovery. "
+                    + VoidFilterCustody.describe(entry));
+            }
+        }
+    }
+
     private static void applyReset(Path stateFile, ActiveStorage active, StorageDatabase database)
         throws IOException, SQLException {
         if (!active.matches(database)) {
@@ -180,6 +204,7 @@ final class StorageMigration {
             if (active.dataset().equals(current)) {
                 StorageManager.ensureLifetimePlayerTable(connection, database);
                 StorageManager.ensureOverdraftNoticeTable(connection, database);
+                VoidFilterCustody.ensureSchema(connection, database);
                 Set<String> present = tableNames(connection, database.isRemote());
                 List<String> legacyMetrics = LEGACY_METRICS_TABLES.stream().filter(present::contains).toList();
                 if (database.isRemote()) {
@@ -428,7 +453,8 @@ final class StorageMigration {
                 statement.executeUpdate("DELETE FROM " + table.name());
             }
         }
-        if ((StorageManager.PLAYER_LIFETIME_TABLE.equals(table.name()) || StorageManager.OVERDRAFT_NOTICE_TABLE.equals(table.name()))
+        if ((StorageManager.PLAYER_LIFETIME_TABLE.equals(table.name()) || StorageManager.OVERDRAFT_NOTICE_TABLE.equals(table.name())
+            || VoidFilterCustody.RECEIPTS.equals(table.name()))
             && !tableNames(input, source.isRemote()).contains(table.name())) {
             return;
         }

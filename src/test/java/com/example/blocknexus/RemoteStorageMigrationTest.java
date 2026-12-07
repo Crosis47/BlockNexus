@@ -51,6 +51,7 @@ class RemoteStorageMigrationTest {
         UUID player = UUID.randomUUID();
         try (var connection = sqlite.openConnection(); var sql = connection.createStatement();
              var audit = connection.prepareStatement("INSERT INTO nexus_admin_audit(ts, target_uuid, action) VALUES(1, ?, 'LEGACY')")) {
+            sql.execute("DROP TABLE " + VoidFilterCustody.RECEIPTS);
             sql.execute("ALTER TABLE nexus_admin_audit DROP COLUMN world_group");
             sql.execute("ALTER TABLE nexus_admin_audit DROP COLUMN mode");
             audit.setString(1, player.toString());
@@ -130,13 +131,29 @@ class RemoteStorageMigrationTest {
             assertEquals(1, scalar(connection, "SELECT COUNT(*) FROM nexus_tracked_items WHERE slot=0"));
         }
 
+        // A committed clear whose publication was lost must resolve against the remote source at the switch.
+        var sample = new VoidFilterCustody.Entry(UUID.randomUUID(), player, false, "STONE",
+            "test sample payload", 1, VoidFilterCustody.State.COMMITTING);
+        remoteOutbox.filterCustody().save(sample);
+        try (var connection = destination.openConnection(); var sql = connection.createStatement()) {
+            sql.executeUpdate("INSERT INTO nexus_trash_filter(uuid, slot, material, item_stack) VALUES ('"
+                + player + "', 0, 'STONE', 'test sample payload')");
+            connection.setAutoCommit(false);
+            assertEquals(1, sql.executeUpdate("DELETE FROM nexus_trash_filter WHERE uuid='" + player + "' AND slot=0"));
+            VoidFilterCustody.recordCommit(connection, destination, sample);
+            connection.commit();
+        }
         config.set("storage.type", "sqlite");
-        StorageMigration.prepare(plugin, sqlite, new TransferOutbox(outboxPath));
+        var switchedOutbox = new TransferOutbox(outboxPath);
+        StorageMigration.prepare(plugin, sqlite, switchedOutbox);
+        assertEquals(java.util.List.of(sample.withState(VoidFilterCustody.State.RETURN)),
+            switchedOutbox.filterCustody().returns(player));
         assertEquals("sqlite", YamlConfiguration.loadConfiguration(state.toFile()).getString("type"));
         try (var connection = sqlite.openConnection()) {
             assertEquals(1, scalar(connection, "SELECT COUNT(*) FROM nexus_admin_audit WHERE world_group='builders' AND mode='player'"));
             assertEquals(26, scalar(connection, "SELECT amount FROM nexus_storage"));
             assertEquals(26, scalar(connection, "SELECT amount FROM nexus_lifetime_player_totals"));
+            assertEquals(0, scalar(connection, "SELECT COUNT(*) FROM nexus_trash_filter"));
         }
         verifyRemoteAdminMerge(destination, plugin);
         verifyRemoteNetwork(destination, plugin);
