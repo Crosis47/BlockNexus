@@ -117,11 +117,16 @@ public final class ProbeClient {
 
     private static final class FeedbackPackets {
         private boolean capturing;
+        private boolean capturingPickup;
 
         void receive(Packet packet) {
             if (packet instanceof ClientboundSystemChatPacket chat) {
                 String text = PlainTextComponentSerializer.plainText().serialize(chat.getContent());
-                if (text.equals("Nexus feedback begins")) {
+                if (text.startsWith("Nexus pickup sound ")) {
+                    String phase = text.substring("Nexus pickup sound ".length());
+                    capturingPickup = !phase.equals("end");
+                    System.out.println("NEXUS_PICKUP_SOUND " + phase);
+                } else if (text.equals("Nexus feedback begins")) {
                     capturing = true;
                     System.out.println("P3_01 BEGIN");
                 } else if (text.equals("Nexus feedback ends")) {
@@ -132,9 +137,13 @@ public final class ProbeClient {
                 }
             } else if (capturing && packet instanceof ClientboundSetActionBarTextPacket actionBar) {
                 message(PlainTextComponentSerializer.plainText().serialize(actionBar.getText()), true);
-            } else if (capturing && packet instanceof ClientboundSoundPacket sound) {
+            } else if ((capturing || capturingPickup) && packet instanceof ClientboundSoundPacket sound) {
                 String key = sound.getSound().getName();
                 if (!key.contains(":")) key = "minecraft:" + key;
+                if (capturingPickup && key.equals("minecraft:entity.item.pickup")) {
+                    System.out.println("NEXUS_PICKUP_SOUND " + sound.getCategory() + " " + sound.getVolume() + " " + sound.getPitch());
+                }
+                if (!capturing) return;
                 if (sound.getCategory().name().equals("PLAYER") && (key.contains("soul_escape")
                     || key.contains("block.ender_chest") || key.contains("block.vault.insert_item") || key.contains("item.bundle"))) {
                     System.out.println("P3_01 PERSONAL " + key);

@@ -8,6 +8,7 @@ final class NexusSounds {
     private static final String ENDER_EYE_DEATH = "minecraft:entity.ender_eye.death";
     private static final String BUNDLE_INSERT = "minecraft:item.bundle.insert";
     private static final String BUNDLE_REMOVE = "minecraft:item.bundle.remove_one";
+    private static final String ITEM_PICKUP = "minecraft:entity.item.pickup";
     private static final String NEXUS_BIND = "minecraft:block.enchantment_table.use";
     private static final String NEXUS_RELEASE = "minecraft:block.respawn_anchor.deplete";
     private static final String VAULT_KEY_INSERT = "minecraft:block.vault.insert_item";
@@ -47,6 +48,10 @@ final class NexusSounds {
 
     static void playNexusOffer(Player player) {
         playSoulEscape(player);
+    }
+
+    static void playNexusPickup(Player player) {
+        play(player, ITEM_PICKUP, 0.2f, 1.8f);
     }
 
     static void playNexusBind(Player player) {

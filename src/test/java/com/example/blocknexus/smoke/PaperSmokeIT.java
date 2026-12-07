@@ -153,7 +153,7 @@ class PaperSmokeIT {
 
             String report = Files.readString(serverLog);
             for (String marker : List.of("CONFIG_TRANSACTION_PASS", "P3_02_SHORTCUT_ACCESS_PASS", "P3_01_FEEDBACK_PASS", "COMMAND_IDENTITIES_AND_DELIVERY_PASS", "P1_07_JAVA_LAYOUT_PASS", "P1_07_BEDROCK_LAYOUT_PASS", "P1_11_NAVIGATION_PASS",
-                "EMPTY_SERVER_NODES_PASS", "NEXUS_FIRST_PICKUP_PASS", "PICKUP_PARTIAL_PASS", "PICKUP_NO_FIT_PASS", "PICKUP_CANCELLED_PASS",
+                "EMPTY_SERVER_NODES_PASS", "NEXUS_FIRST_PICKUP_PASS", "NEXUS_FIRST_FULL_HOTBAR_PLACEMENT_PASS", "PICKUP_PARTIAL_PASS", "PICKUP_NO_FIT_PASS", "PICKUP_CANCELLED_PASS",
                 "CUSTODY_DEATH_DROP_PASS", "CUSTODY_KEEP_INVENTORY_PASS", "CUSTODY_LATE_KEEP_PASS",
                 "CUSTODY_CLEARED_KEEP_PASS", "CUSTODY_FULL_INVENTORY_PASS",
                 "CUSTODY_CURSOR_RESTORE_PASS", "CUSTODY_REPLACED_PASS", "CUSTODY_CURSOR_PASS", "CUSTODY_EXTERNAL_PASS",
@@ -193,6 +193,9 @@ class PaperSmokeIT {
                     "P3_01 WORLD minecraft:block.ender_chest.close",
                     "P3_01 FULL", "P3_01 FULL", "P3_01 FULL", "P3_01 CULL", "P3_01 END"),
                 feedback, () -> logs(run.resolve("client-1.log"), serverLog));
+            var pickupSounds = clientPackets.stream().filter(line -> line.startsWith("NEXUS_PICKUP_SOUND ")).toList();
+            assertEquals(List.of("NEXUS_PICKUP_SOUND failed", "NEXUS_PICKUP_SOUND retry",
+                "NEXUS_PICKUP_SOUND PLAYER 0.2 1.8", "NEXUS_PICKUP_SOUND muted", "NEXUS_PICKUP_SOUND end"), pickupSounds);
             var craftPackets = clientPackets.stream().filter(line -> line.startsWith("P1_14_")).toList();
             var expectedCraftPackets = new java.util.ArrayList<String>();
             for (String name : List.of("normal", "shift", "full-inventory", "blocked-cursor", "number-key",

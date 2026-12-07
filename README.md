@@ -150,7 +150,7 @@ If a player has a Nexus and the `blocknexus.autodeposit` permission, picked-up t
 
 In Creative, the Nexus voids those pickups just like the Void Filter. They do not count toward storage or deposit totals.
 
-On Paper 26.3, when no other plugin has registered a later pickup handler or a late attempt handler, eligible blocks go directly into the Nexus even with a full inventory. Vanilla handles any remainder on a subsequent pickup attempt. If a plugin has one of those handlers, or the attempt event is unavailable, Block Nexus uses the existing inventory-first flow with those protections. The Void Filter, Creative voiding, and overflow culling still require room for at least one item from the stack.
+On Paper 26.3, eligible blocks can go directly into the Nexus even with a full inventory, including while holding the Nexus in placement mode. Block Nexus checks pickup permissions and honors plugin vetoes on the ground drop. Vanilla handles any remainder on a subsequent pickup attempt. If the attempt event is unavailable or another handler can still veto the attempt after Block Nexus runs, the existing pickup flow applies. The Void Filter, Creative voiding, and overflow culling still require room for at least one item from the stack.
 
 - In player mode, the material must already be bound to one of that player's Nodes.
 - In server mode, the material must be listed in `tracking.server-bins.materials`.
