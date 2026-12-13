@@ -130,6 +130,12 @@ final class StorageMigration {
 
         if (active.type().equals(destination.type())) {
             try (Connection conn = destination.openExistingConnection()) {
+                if (active.matches(destination) && isEmptyDatabase(conn, destination)) {
+                    UUID replacement = UUID.randomUUID();
+                    initializeReplacement(conn, destination, replacement, stateFile);
+                    plugin.getLogger().warning("The recorded Block Nexus database was empty. Created a fresh dataset.");
+                    return replacement;
+                }
                 requireDataset(conn, active.dataset(), "configured");
                 requireCurrentLayout(conn);
                 UUID enderChestReset = readDatasetValue(conn, ENDER_CHEST_RESET_ROW);
@@ -192,6 +198,32 @@ final class StorageMigration {
         }
     }
 
+    private static boolean isEmptyDatabase(Connection connection, StorageDatabase database) throws SQLException {
+        // SQLite retains sqlite_sequence after the last AUTOINCREMENT table is dropped.
+        String sql = database.isRemote()
+            ? "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() LIMIT 1"
+            : "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' LIMIT 1";
+        try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
+            return !rows.next();
+        }
+    }
+
+    private static void initializeReplacement(Connection connection, StorageDatabase database, UUID replacement,
+                                              Path stateFile) throws SQLException, IOException {
+        createDatasetTable(connection, database);
+        createStorageTables(connection, database);
+        connection.setAutoCommit(false);
+        try {
+            insertDataset(connection, replacement);
+            saveEnderChestReset(connection, replacement);
+            connection.commit();
+        } catch (SQLException | RuntimeException e) {
+            rollback(connection, e);
+            throw e;
+        }
+        ActiveStorage.save(stateFile, database, replacement);
+    }
+
     private static void applyReset(Path stateFile, ActiveStorage active, StorageDatabase database)
         throws IOException, SQLException {
         if (!active.matches(database)) {
@@ -199,6 +231,10 @@ final class StorageMigration {
         }
         try (Connection connection = database.openExistingConnection()) {
             UUID replacement = active.pendingReset();
+            if (isEmptyDatabase(connection, database)) {
+                initializeReplacement(connection, database, replacement, stateFile);
+                return;
+            }
             UUID current = readDataset(connection);
             requireCurrentLayout(connection);
             if (active.dataset().equals(current)) {

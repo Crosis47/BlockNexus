@@ -3,6 +3,8 @@ package com.example.blocknexus;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +19,53 @@ import static org.junit.jupiter.api.Assertions.*;
 class StorageMigrationTest {
     @TempDir
     Path folder;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void emptyRecordedDatabaseGetsFreshTablesAndStableResetId(boolean scheduled) throws Exception {
+        var plugin = StorageTestFixture.plugin(folder, new YamlConfiguration());
+        var database = new StorageDatabase(plugin);
+        var outbox = new TransferOutbox(folder.resolve("transfers"));
+        StorageMigration.prepare(plugin, database, outbox);
+        var state = folder.resolve("storage-state.yml").toFile();
+        String original = YamlConfiguration.loadConfiguration(state).getString("dataset");
+        if (scheduled) assertTrue(StorageMigration.scheduleReset(plugin, database, true));
+        String pending = YamlConfiguration.loadConfiguration(state).getString("pending-reset");
+        try (var connection = database.openConnection(); var sql = connection.createStatement()) {
+            var tables = new java.util.ArrayList<String>();
+            try (var rows = sql.executeQuery("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")) {
+                while (rows.next()) tables.add(rows.getString(1));
+            }
+            for (String table : tables) sql.execute("DROP TABLE " + table);
+        }
+
+        UUID reset = StorageMigration.prepare(plugin, database, outbox);
+        assertNotNull(reset);
+        assertNotEquals(original, reset.toString());
+        if (scheduled) assertEquals(pending, reset.toString());
+        assertEquals(reset.toString(), YamlConfiguration.loadConfiguration(state).getString("dataset"));
+        assertEquals(reset, StorageMigration.prepare(plugin, database, outbox));
+        try (var connection = database.openConnection()) {
+            for (String table : java.util.List.of("nexus_storage", "nexus_network_members", "nexus_tracked_items")) {
+                assertEquals(0, scalar(connection, "SELECT COUNT(*) FROM " + table));
+            }
+        }
+    }
+
+    @Test
+    void missingDatasetTableAloneDoesNotAuthorizeReinitialization() throws Exception {
+        var plugin = StorageTestFixture.plugin(folder, new YamlConfiguration());
+        var database = new StorageDatabase(plugin);
+        var outbox = new TransferOutbox(folder.resolve("transfers"));
+        StorageMigration.prepare(plugin, database, outbox);
+        var state = folder.resolve("storage-state.yml");
+        byte[] original = Files.readAllBytes(state);
+        try (var connection = database.openConnection(); var sql = connection.createStatement()) {
+            sql.execute("DROP TABLE blocknexus_dataset");
+        }
+        assertThrows(SQLException.class, () -> StorageMigration.prepare(plugin, database, outbox));
+        assertArrayEquals(original, Files.readAllBytes(state));
+    }
 
     @Test
     void resetReconcilesFilterCustodyBeforeClearingReceipts() throws Exception {

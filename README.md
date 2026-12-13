@@ -324,6 +324,8 @@ World group commands:
 
 SQLite is the default and stores data in `plugins/BlockNexus/storage.db`. For MySQL 8.4 or MariaDB, create a database and grant a dedicated user `CREATE`, `SELECT`, `INSERT`, `UPDATE`, and `DELETE` privileges on it. Block Nexus creates its tables at startup. Use a database dedicated to one Minecraft server instance.
 
+If all tables are dropped from the recorded database, Block Nexus recreates them on startup and resets Ender Chest unlocks. Keep `storage-state.yml` in place. This creates empty storage. To recover deleted data, restore a consistent backup before starting the server. Pending transfers or unresolved filter commits still require the original dataset.
+
 ### Pending item transfers
 
 Player deposits, withdrawals, auto-deposits, and placement record their effects under `plugins/BlockNexus/transfer-outbox/`. One background writer commits each completed transfer, its network or lifetime accounting, and any new node binding in one database transaction. If the database is unavailable, completed records stay in the outbox and replay in order on startup against the original database. Include the outbox and `storage-state.yml` with consistent storage backups. MySQL and MariaDB transfer tables use InnoDB.
