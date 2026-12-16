@@ -47,6 +47,7 @@ import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.world.GenericGameEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -136,7 +137,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     private final NativePickupHooks nativePickupHooks = new NativePickupHooks();
     private Runnable afterPickupObservation;
     private enum DeathCase {
-        NORMAL, KEEP, LATE_KEEP, CLEARED_KEEP, REPLACED, CURSOR, EXTERNAL, LATE_EXTERNAL, CANCELLED_PLAYER_DROP,
+        NORMAL, KEEP, LATE_KEEP, MONITOR_KEEP, CLEARED_KEEP, REPLACED, CURSOR, EXTERNAL, LATE_EXTERNAL, CANCELLED_PLAYER_DROP,
         CANCELLED_DROP, RETRY, FINISHED
     }
 
@@ -681,7 +682,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             check(player.performCommand("nexus cull on") && storage.isCullOverflowEnabled(id), "cull fixture could not enable culling");
             arena = player.getLocation();
             pickup(62, () -> {
-                var nativePickup = List.of(new Pickup(2, 9, false));
+                var nativePickup = List.of(new Pickup(11, 0, false));
                 check(pickups.equals(nativePickup) && legacyPickups.equals(nativePickup) && invCount(BLOCK) == 62
                     && !ground.isValid() && storage.getAmount(id, BLOCK.name()) == 11,
                     "muted cull changed a full-node pickup result");
@@ -1642,6 +1643,16 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         run("Nexus custody before world inventory switching", () -> scope.assertRestored("world inventory boundary"));
     }
 
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void switchModeInventory(PlayerGameModeChangeEvent event) {
+        var scope = placementScopeProbe;
+        if (scope == null || scope.otherProfile == null || !event.getPlayer().equals(player)) return;
+        var inventory = player.getInventory();
+        var outgoing = inventory.getContents();
+        inventory.setContents(scope.otherProfile);
+        scope.otherProfile = outgoing;
+    }
+
     private static final class PlacementScopeProbe {
         private static final String ORIGIN = "placement-origin";
         private static final String DESTINATION = "placement-next";
@@ -1656,6 +1667,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         private PermissionAttachment use;
         private PermissionAttachment place;
         private Runnable blockBoundary;
+        private ItemStack[] otherProfile;
         private Item dropped;
         private boolean dropCancelled;
 
@@ -1686,7 +1698,23 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                 storage.setAmount(TrackingMode.PLAYER, group, playerId, BLOCK.name(), 10);
                 storage.setAmount(TrackingMode.SERVER, group, playerId, BLOCK.name(), 30);
             }
-            probe.later(8, "send placement with a group and tracking change", () -> nativeBlock(false, this::fallbackBlock));
+            probe.later(8, "game mode inventory switch", this::switchProfiles);
+        }
+
+        private void switchProfiles() {
+            probe.equipProjection();
+            otherProfile = new ItemStack[player.getInventory().getSize()];
+            player.setGameMode(GameMode.CREATIVE);
+            check(player.getGameMode() == GameMode.CREATIVE && isDeliveredNexus(otherProfile[0]),
+                "game mode switch saved a projection instead of the original Nexus");
+            probe.later(3, "return to Survival inventory", () -> {
+                check(probe.countInventoryNexus() == 0, "Nexus leaked into Creative");
+                player.setGameMode(GameMode.SURVIVAL);
+                otherProfile = null;
+                check(player.getGameMode() == GameMode.SURVIVAL, "could not return to Survival");
+                assertRestored("game mode inventory switch");
+                nativeBlock(false, this::fallbackBlock);
+            });
         }
 
         private int owned(TrackingMode mode, String group) {
@@ -3612,6 +3640,8 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         while (drops.hasNext()) {
             ItemStack drop = drops.next();
             if (!isMarkedNexus(drop)) continue;
+            check(Arrays.stream(event.getEntity().getInventory().getContents()).anyMatch(drop::equals),
+                "exact grave could not match the Nexus drop to an inventory slot");
             externalDrop = drop.clone();
             drops.remove();
             break;
@@ -3650,8 +3680,12 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         if (!event.getEntity().equals(player)) return;
         run("death event " + deathCase, () -> {
             if (deathCase == DeathCase.LATE_EXTERNAL) takeNexusDrop(event);
+            if (deathCase == DeathCase.MONITOR_KEEP) {
+                event.setKeepInventory(true);
+                event.getDrops().clear();
+            }
             boolean keep = deathCase == DeathCase.KEEP || deathCase == DeathCase.LATE_KEEP
-                || deathCase == DeathCase.CLEARED_KEEP || deathCase == DeathCase.RETRY;
+                || deathCase == DeathCase.MONITOR_KEEP || deathCase == DeathCase.CLEARED_KEEP || deathCase == DeathCase.RETRY;
             check(event.getKeepInventory() == keep,
                 "unexpected keep-inventory flag");
             check(event.getDrops().stream().noneMatch(PaperSmokeProbe::isPreview), "projection entered death drops");
@@ -3686,7 +3720,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                             "restoring the Nexus overwrote the replacement item");
                     }
                 }
-                case KEEP, LATE_KEEP, CLEARED_KEEP -> {
+                case KEEP, LATE_KEEP, MONITOR_KEEP, CLEARED_KEEP -> {
                     check(drops.isEmpty(), "keep-inventory death spawned a Nexus");
                     assertInventoryCustody("keep-inventory death");
                 }
@@ -3714,7 +3748,8 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             switch (deathCase) {
                 case NORMAL -> killWithProjection(DeathCase.KEEP);
                 case KEEP -> killWithProjection(DeathCase.LATE_KEEP);
-                case LATE_KEEP -> killWithProjection(DeathCase.CLEARED_KEEP);
+                case LATE_KEEP -> killWithProjection(DeathCase.MONITOR_KEEP);
+                case MONITOR_KEEP -> killWithProjection(DeathCase.CLEARED_KEEP);
                 case CLEARED_KEEP -> {
                     fullInventoryRestore(event);
                     cursorRestore();
@@ -3870,15 +3905,14 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             meta.setDisplayName("Marked smoke block");
             modified.setItemMeta(meta);
             var full = new Pickup(11, 0, false);
-            var partial = new Pickup(2, 9, false);
             var directPartial = new Pickup(5, 6, false);
             var vetoedPartial = new Pickup(5, 6, true);
             runCases(List.of(
                 new DirectPickup("protected full fit", 0, 11, 11, 0, 0, PickupGate.NONE, full),
-                new DirectPickup("protected partial fit", 62, 11, 11, 62, 0, PickupGate.NONE, partial),
+                new DirectPickup("protected partial fit", 62, 11, 11, 62, 0, PickupGate.NONE, full),
                 new DirectPickup("protected zero fit", 64, 11, 11, 64, 0, PickupGate.NONE, full),
-                new DirectPickup("protected capped full fit", 0, 5, 5, 6, 0, PickupGate.NONE, full),
-                new DirectPickup("protected capped partial fit", 62, 5, 5, 64, 4, PickupGate.NONE, partial, new Pickup(2, 4, false)),
+                new DirectPickup("protected capped full fit", 0, 5, 5, 6, 0, PickupGate.NONE, directPartial, new Pickup(6, 0, false)),
+                new DirectPickup("protected capped partial fit", 62, 5, 5, 64, 4, PickupGate.NONE, directPartial, new Pickup(2, 4, false)),
                 new DirectPickup("protected capped zero fit", 64, 5, 5, 64, 6, PickupGate.NONE, directPartial),
                 new DirectPickup("disabled auto-pickup", 0, 11, 0, 11, 0, PickupGate.PERMISSION, full),
                 new DirectPickup("ineligible block metadata", modified, 0, 11, 0, 11, 0, PickupGate.NONE, List.of(full)),
@@ -3886,6 +3920,8 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                 new DirectPickup("late attempt veto", 62, 11, 0, 62, 11, PickupGate.LATE_ATTEMPT),
                 new DirectPickup("pickup delay", 0, 11, 0, 0, 11, PickupGate.DELAY),
                 new DirectPickup("different owner", 0, 11, 0, 0, 11, PickupGate.OWNER, full),
+                new DirectPickup("legacy pickup veto with room", 0, 5, 0, 0, 11, PickupGate.LEGACY_VETO, vetoedPartial),
+                new DirectPickup("entity pickup veto with room", 62, 5, 0, 62, 11, PickupGate.ENTITY_VETO, vetoedPartial),
                 new DirectPickup("legacy pickup veto with no room", 64, 5, 0, 64, 11, PickupGate.LEGACY_VETO, vetoedPartial),
                 new DirectPickup("entity pickup veto with no room", 64, 5, 0, 64, 11, PickupGate.ENTITY_VETO, vetoedPartial),
                 new DirectPickup("mutated zero-fit drop", 64, 5, 0, 64, 11, PickupGate.MUTATION, directPartial),
@@ -3991,7 +4027,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                     test.label() + " did not start with the expected native fit, remaining " + firstRemaining);
                 assertTotals(test, before);
                 assertCallbacks(test);
-                if (gate == PickupGate.UNPROTECTED) {
+                if (gate == PickupGate.UNPROTECTED || gate == PickupGate.NONE) {
                     check(maxSlotAmount <= test.carried(), test.label() + " temporarily inserted directly handled items");
                 }
                 if (gate == PickupGate.MUTATION) {

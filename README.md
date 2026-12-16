@@ -142,6 +142,8 @@ If you leave overdrawn, each member with a positive balance covers a share based
 2. Use the glinting block in hand to place it with the block's vanilla controls.
 3. Sneak and attack while holding it to exit placement mode.
 
+Changing game modes ends placement mode. Block Nexus restores the Nexus before InventoryNexus saves the outgoing profile, so you can select a node again when you return.
+
 The Nexus keeps its selected block form when you switch active hotbar slots. During placement mode, you can move it between hotbar slots or to and from the offhand. With the selected block in your main hand, use your normal drop control (Q by default on Java) to drop one block from the node's stock. End placement mode before you put the Nexus in your main inventory, use it in a workstation, store it, or drop the Nexus itself. Death ends placement mode and restores the Nexus for normal death drops or grave storage. In Creative, any bound block node can be selected for unlimited placement, even when it is empty. In Survival, each successful placement spends one block from storage. A blocked or cancelled placement preserves the balance.
 
 ## Auto-Deposit
@@ -150,11 +152,15 @@ If a player has a Nexus and the `blocknexus.autodeposit` permission, picked-up t
 
 In Creative, the Nexus voids those pickups just like the Void Filter. They do not count toward storage or deposit totals.
 
-On Paper 26.3, eligible blocks can go directly into the Nexus even with a full inventory, including while holding the Nexus in placement mode. When another plugin listens for Bukkit pickups and at least one item fits, Minecraft handles the pickup first so listeners see the native amounts and can veto it. Block Nexus checks the result on the next tick and deposits eligible blocks. With a full inventory, Bukkit pickup listeners see only the amount reserved for direct deposit and can still veto it. If the attempt event is unavailable or a later attempt listener can still veto it, Block Nexus uses the native pickup flow. The Void Filter, Creative voiding, and overflow culling require room for at least one item from the stack.
+On Paper, eligible blocks go straight from the ground into the Nexus, including during placement mode and with a full inventory. Bukkit pickup listeners can veto the amount the Nexus would take. If a node fills up, Minecraft can pick up the remaining blocks separately unless overflow culling is enabled.
+
+On Spigot, at least one block must fit in your inventory. Block Nexus can deposit directly once other pickup listeners have run. If a plugin can still veto the pickup, Block Nexus waits for Minecraft to finish and checks the result on the next tick. The Void Filter, Creative voiding, and overflow culling require room for at least one item from the stack.
 
 - In player mode, the material must already be bound to one of that player's Nodes.
 - In server mode, the material must be listed in `tracking.server-bins.materials`.
 - For a Networked Node, matching pickups are credited to your node balance.
+
+With a compatible SmartPack build installed, manual and automatic inventory packing also deposit newly made tracked blocks after recipe chains finish. Keep a Nexus with you and use the same permissions and bindings as for pickups. Existing blocks, chest results, Creative outputs and excess blocks stay in place. Ground pickup filters and culling do not apply to packing.
 
 ## Void Filter
 

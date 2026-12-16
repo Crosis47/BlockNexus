@@ -102,6 +102,7 @@ public final class NexusPlacementListener implements Listener {
         private boolean pendingBedrockSwing;
         private PlayerDeathEvent death;
         private ItemStack deathOffer;
+        private int deathSlot = -1;
 
         private HeldNexus(int slot, ItemStack book, boolean bedrock) {
             this.slot = slot;
@@ -360,22 +361,26 @@ public final class NexusPlacementListener implements Listener {
             });
             return;
         }
-        transferCustody(player, releaseProjection(player, held), null, null);
+        transferCustody(player, releaseProjection(player, held), null);
     }
 
-    private SavedNexus releaseProjection(Player player, HeldNexus held) {
+    private void settleProjection(Player player, HeldNexus held) {
         if (held.onCursor) {
             finishObservedUse(held, false);
         } else {
             reconcileUse(player, held);
             returnSurplus(player, held);
         }
+    }
+
+    private SavedNexus releaseProjection(Player player, HeldNexus held) {
+        if (held.deathOffer == null) settleProjection(player, held);
         equipped.remove(player.getUniqueId());
         dirtyProjections.remove(player.getUniqueId());
         return new SavedNexus(held.slot, held.template, held.book);
     }
 
-    private void transferCustody(Player player, SavedNexus saved, PlayerDeathEvent death, ItemStack offered) {
+    private void transferCustody(Player player, SavedNexus saved, HeldNexus dying) {
         var inventory = player.getInventory();
         int slot = saved == null ? -1 : returnSlot(player, saved);
         for (int i = 0; i < inventory.getSize(); i++) {
@@ -385,13 +390,19 @@ public final class NexusPlacementListener implements Listener {
         if (saved == null) return;
 
         var data = player.getPersistentDataContainer();
-        if (death != null) {
+        if (dying != null) {
+            PlayerDeathEvent death = dying.death;
+            ItemStack offered = dying.deathOffer;
+            // Leave any replacement made by another listener alone.
+            boolean mirrored = dying.deathSlot >= 0 && offered.equals(inventory.getItem(dying.deathSlot));
+            if (mirrored) slot = dying.deathSlot;
             List<ItemStack> drops = death.getDrops();
             int offeredIndex = findDeathOffer(drops, offered);
             boolean cancelled = death instanceof Cancellable cancellable && cancellable.isCancelled();
             if (!cancelled && !death.getKeepInventory()) {
                 if (offered != null && offeredIndex < 0) {
                     // A death listener took or replaced the real Nexus in the drop list.
+                    if (mirrored) inventory.clear(slot);
                     data.remove(STORED_NEXUS);
                     return;
                 }
@@ -401,6 +412,8 @@ public final class NexusPlacementListener implements Listener {
                 meta.getPersistentDataContainer().set(DEATH_DROP, PersistentDataType.STRING, token);
                 drop.setItemMeta(meta);
                 if (offeredIndex < 0) drops.add(drop);
+                // Late exact-slot listeners compare all metadata, including the spawn token.
+                if (mirrored) inventory.setItem(slot, drop.clone());
                 pendingDeathDrops.put(token, new DeathDrop(death, drop));
                 // The snapshot remains authoritative until the drop reaches ItemSpawnEvent.
                 return;
@@ -452,13 +465,14 @@ public final class NexusPlacementListener implements Listener {
     private static void finishUnspawnedDeathDrop(DeathDrop drop) {
         var event = drop.event();
         ItemStack item = drop.offered();
+        boolean kept = event.getKeepInventory() || (event instanceof Cancellable cancelled && cancelled.isCancelled());
+        if (kept) confirmKeptMirror(drop);
         var meta = item.getItemMeta();
         if (meta != null && meta.getPersistentDataContainer().has(DEATH_DROP, PersistentDataType.STRING)) {
             meta.getPersistentDataContainer().remove(DEATH_DROP);
             item.setItemMeta(meta);
         }
-        if (event.getKeepInventory() || (event instanceof Cancellable cancellable && cancellable.isCancelled())) return;
-        if (findDeathOffer(event.getDrops(), item) < 0) {
+        if (!kept && findDeathOffer(event.getDrops(), item) < 0) {
             // A later death handler took the offer and prevented the vanilla spawn.
             event.getEntity().getPersistentDataContainer().remove(STORED_NEXUS);
         }
@@ -522,7 +536,7 @@ public final class NexusPlacementListener implements Listener {
         YamlConfiguration snapshot = readBook(data.get(STORED_NEXUS, PersistentDataType.STRING));
         SavedNexus saved = snapshot == null ? null : new SavedNexus(snapshot.getInt("slot", -1),
             snapshot.getItemStack("projection"), snapshot.getItemStack("nexus"));
-        transferCustody(player, saved, null, null);
+        transferCustody(player, saved, null);
 
         // Recover placement stacks saved by the previous build, which embedded the Nexus in the item.
         var inv = player.getInventory();
@@ -579,6 +593,16 @@ public final class NexusPlacementListener implements Listener {
         }
         if (!offered) drops.add(book);
         held.deathOffer = book;
+
+        // Exact-slot graves match the inventory against the drop list before vanilla clears it.
+        Player player = event.getEntity();
+        settleProjection(player, held);
+        int slot = returnSlot(player, new SavedNexus(held.slot, held.template, held.book));
+        if (slot < 0) slot = player.getInventory().firstEmpty();
+        if (slot >= 0) {
+            player.getInventory().setItem(slot, book.clone());
+            held.deathSlot = slot;
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -589,7 +613,7 @@ public final class NexusPlacementListener implements Listener {
 
         var drops = event.getDrops();
         drops.removeIf(NexusPlacementListener::isPlacementPreview);
-        transferCustody(player, releaseProjection(player, held), event, held.deathOffer);
+        transferCustody(player, releaseProjection(player, held), held);
         plugin.disablePlacementMode(player);
     }
 
@@ -608,12 +632,13 @@ public final class NexusPlacementListener implements Listener {
         beforeTeleport(event);
     }
 
-    @EventHandler(ignoreCancelled = true, priority = EventPriority.LOWEST)
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
     public void beforeGameModeChange(PlayerGameModeChangeEvent event) {
         Player player = event.getPlayer();
-        HeldNexus held = equipped.get(player.getUniqueId());
-        if (held != null && !held.delivering) reconcileUse(player, held);
-        if (hasArmedPlacement(player)) refreshSoon(player);
+        // InventoryNexus saves and replaces the inventory at MONITOR, before the next tick.
+        if (hasArmedPlacement(player)) plugin.disablePlacementMode(player);
+        // A nested mode change during a block placement or drop cannot wait for deferred restoration.
+        if (equipped.containsKey(player.getUniqueId())) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -1043,6 +1068,22 @@ public final class NexusPlacementListener implements Listener {
         refreshSoon(drop.player());
     }
 
+    private static void confirmKeptMirror(DeathDrop drop) {
+        // A later MONITOR handler can still retain the inventory after we marked the drop.
+        Player player = drop.event().getEntity();
+        var inventory = player.getInventory();
+        for (int slot = 0; slot < inventory.getSize(); slot++) {
+            ItemStack item = inventory.getItem(slot);
+            if (!drop.offered().equals(item)) continue;
+            var meta = item.getItemMeta();
+            meta.getPersistentDataContainer().remove(DEATH_DROP);
+            item.setItemMeta(meta);
+            inventory.setItem(slot, item);
+            player.getPersistentDataContainer().remove(STORED_NEXUS);
+            return;
+        }
+    }
+
     private void confirmDeathDrop(ItemSpawnEvent event, ItemStack item, String token) {
         DeathDrop drop = pendingDeathDrops.remove(token);
         var meta = item.getItemMeta();
@@ -1051,6 +1092,7 @@ public final class NexusPlacementListener implements Listener {
         event.getEntity().setItemStack(item);
         if (drop == null) return;
         if (drop.event().getKeepInventory()) {
+            confirmKeptMirror(drop);
             event.setCancelled(true);
         } else if (!event.isCancelled()) {
             drop.event().getEntity().getPersistentDataContainer().remove(STORED_NEXUS);

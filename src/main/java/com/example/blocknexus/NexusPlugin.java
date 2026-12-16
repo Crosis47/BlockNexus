@@ -39,6 +39,7 @@ public class NexusPlugin extends JavaPlugin {
     private static NexusPlugin instance;
     private StorageDatabase storageDatabase;
     private StorageManager storageManager;
+    private NexusPickupListener pickupListener;
     private TransferOutbox transferOutbox;
     private NexusTrackingManager nexusTrackingManager;
     private NexusModeManager nexusModeManager;
@@ -59,6 +60,7 @@ public class NexusPlugin extends JavaPlugin {
     private static final long BAR_KEEPALIVE_TICKS = 20L;
     private final Map<UUID, PlacementBar> placementBars = new HashMap<>();
     private final Map<UUID, DepositBar> pendingDeposits = new HashMap<>();
+    private final Map<UUID, Map<Material, Integer>> pendingPackNotices = new HashMap<>();
     private final Map<UUID, TextBar> pendingBars = new HashMap<>();
 
     private record PlacementBar(NexusModeManager.PlacementState state, int balance, long tick) {}
@@ -129,7 +131,8 @@ public class NexusPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(this.playerIdentities, this);
         this.networkedBinsGUI = new NetworkedBinsGUI(this);
         getServer().getPluginManager().registerEvents(this.networkedBinsGUI, this);
-        new NexusPickupListener(this).register();
+        pickupListener = new NexusPickupListener(this);
+        pickupListener.register();
         getServer().getPluginManager().registerEvents(new NexusItemNormalizeListener(this), this);
 
         this.nexusUpgradeListener = new NexusUpgradeListener(this);
@@ -267,6 +270,7 @@ public class NexusPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        pendingPackNotices.clear();
         try {
             if (nexusUpgradeListener != null) nexusUpgradeListener.finishPendingUpgrades();
             if (javaNexusPack != null) javaNexusPack.close();
@@ -775,6 +779,61 @@ public class NexusPlugin extends JavaPlugin {
 
         queueBar(player, depletedMaterial == null ? "" : buildPlacementActionBarMessage(depletedMaterial, 0), false);
         if (bedrockAppearance != null) bedrockAppearance.request(player);
+    }
+
+    /**
+     * Optional SmartPack hook. Each slot offers only the newly crafted portion of a
+     * plain stack. Packed items are inventory transfers, never ground-item voids.
+     */
+    public void absorbPackedBlocks(Player player, Material material, int[] produced) {
+        if (!Bukkit.isPrimaryThread() || !isEnabled() || !player.isOnline()
+            || player.getGameMode() == GameMode.CREATIVE || player.getGameMode() == GameMode.SPECTATOR
+            || !isNexusStorableMaterial(material) || !pickupListener.canAutoDeposit(player, material)) return;
+
+        var inventory = player.getInventory();
+        if (produced.length != inventory.getStorageContents().length) return;
+        int offered = 0;
+        for (int amount : produced) {
+            if (amount < 0 || amount > material.getMaxStackSize()) return;
+            offered += amount;
+        }
+        UUID uuid = player.getUniqueId();
+        int requested = getNexusAcceptedDepositAmount(uuid, material, offered);
+        if (requested <= 0) return;
+        var transfer = storageManager.transfer(uuid, material.name(), requested, -1, "SmartPack inventory absorption", accepted -> {
+            int remaining = accepted;
+            for (int slot = 0; slot < produced.length && remaining > 0; slot++) {
+                if (produced[slot] == 0) continue;
+                ItemStack stack = inventory.getItem(slot);
+                if (stack == null || stack.getType() != material || stack.getAmount() < produced[slot]
+                    || !isNexusStorableItem(stack)) continue;
+                int take = Math.min(remaining, produced[slot]);
+                ItemStack leftover = stack.clone();
+                leftover.setAmount(stack.getAmount() - take);
+                inventory.setItem(slot, leftover.getAmount() == 0 ? null : leftover);
+                remaining -= take;
+            }
+            return accepted - remaining;
+        });
+        if (transfer.accepted() > 0) queuePackNotice(player, material, transfer.accepted());
+    }
+
+    private void queuePackNotice(Player player, Material material, int accepted) {
+        // SmartPack offers one material at a time in the same tick. Report the whole run once.
+        UUID id = player.getUniqueId();
+        var amounts = pendingPackNotices.computeIfAbsent(id, key -> new LinkedHashMap<>());
+        boolean first = amounts.isEmpty();
+        amounts.merge(material, accepted, Integer::sum);
+        if (!first) return;
+        getServer().getScheduler().runTask(this, () -> {
+            pendingPackNotices.remove(id);
+            if (getServer().getPlayer(id) != player) return;
+            int total = amounts.values().stream().mapToInt(Integer::intValue).sum();
+            List<String> items = new ArrayList<>();
+            amounts.forEach((type, count) -> items.add("\u00A7b" + count + " × \u00A7f" + NexusGUI.prettyName(type)));
+            String summary = amounts.size() > 1 ? "\u00A7b" + total + " \u00A77blocks — " : "";
+            player.sendMessage("\u00A75The Nexus \u00A77draws in " + summary + String.join("\u00A77, ", items) + "\u00A77.");
+        });
     }
 
     private void absorbLoosePlacementBlocks(Player player, NexusModeManager.PlacementState state) {

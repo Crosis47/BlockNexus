@@ -156,7 +156,7 @@ class PaperSmokeIT {
             for (String marker : List.of("CONFIG_TRANSACTION_PASS", "P3_02_SHORTCUT_ACCESS_PASS", "P3_01_FEEDBACK_PASS", "COMMAND_IDENTITIES_AND_DELIVERY_PASS", "P1_07_JAVA_LAYOUT_PASS", "P1_07_BEDROCK_LAYOUT_PASS", "P1_11_NAVIGATION_PASS",
                 "EMPTY_SERVER_NODES_PASS", "NEXUS_FIRST_PICKUP_PASS", "NEXUS_FIRST_FULL_HOTBAR_PLACEMENT_PASS", "PICKUP_PARTIAL_PASS", "PICKUP_NO_FIT_PASS", "PICKUP_CANCELLED_PASS",
                 "PICKUP_NATIVE_ADMISSION_FAILURE_PASS",
-                "CUSTODY_DEATH_DROP_PASS", "CUSTODY_KEEP_INVENTORY_PASS", "CUSTODY_LATE_KEEP_PASS",
+                "CUSTODY_DEATH_DROP_PASS", "CUSTODY_KEEP_INVENTORY_PASS", "CUSTODY_LATE_KEEP_PASS", "CUSTODY_MONITOR_KEEP_PASS",
                 "CUSTODY_CLEARED_KEEP_PASS", "CUSTODY_FULL_INVENTORY_PASS",
                 "CUSTODY_CURSOR_RESTORE_PASS", "CUSTODY_REPLACED_PASS", "CUSTODY_CURSOR_PASS", "CUSTODY_EXTERNAL_PASS",
                 "CUSTODY_LATE_EXTERNAL_PASS", "CUSTODY_CANCELLED_PLAYER_DROP_PASS",
@@ -203,7 +203,8 @@ class PaperSmokeIT {
             for (String phase : List.of("protected full fit", "protected partial fit", "protected zero fit",
                 "protected capped full fit", "protected capped partial fit", "protected capped zero fit",
                 "disabled auto-pickup", "ineligible block metadata", "attempt veto", "late attempt veto", "pickup delay",
-                "different owner", "legacy pickup veto with no room", "entity pickup veto with no room", "mutated zero-fit drop",
+                "different owner", "legacy pickup veto with room", "entity pickup veto with room",
+                "legacy pickup veto with no room", "entity pickup veto with no room", "mutated zero-fit drop",
                 "direct full fit", "direct partial fit", "direct zero fit", "direct capped full fit",
                 "Void Filter with room", "Void Filter with zero room", "failed with vanilla room", "failed", "retry", "muted", "end")) {
                 expectedPickupSounds.add("NEXUS_PICKUP_SOUND " + phase);

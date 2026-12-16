@@ -85,10 +85,12 @@ public class NexusPickupListener implements Listener {
     }
 
     @SuppressWarnings("deprecation")
-    private boolean permitsDirectDeposit(Player player, Item item, ItemStack original, int accepted) {
+    private boolean permitsDirectDeposit(Player player, Item item, ItemStack original, int accepted, boolean culling) {
         var manager = plugin.getServer().getPluginManager();
         var storage = plugin.getStorageManager();
         var bin = storage.networkBin(player.getUniqueId(), original.getType().name());
+        int reserved = culling
+            ? plugin.getNexusAcceptedDepositAmount(player.getUniqueId(), original.getType(), accepted) : accepted;
         int remaining = original.getAmount() - accepted;
         ItemStack presented = remaining == 0 ? original : withAmount(original, accepted);
         // Match the native event amounts while keeping the same entity and its protection metadata.
@@ -110,7 +112,8 @@ public class NexusPickupListener implements Listener {
             permitted = !pickup.isCancelled() && sameDrop(player, item, presented)
                 && actionFor(player, original) == Action.DEPOSIT
                 && bin.equals(storage.networkBin(player.getUniqueId(), original.getType().name()))
-                && plugin.getNexusAcceptedDepositAmount(player.getUniqueId(), original.getType(), accepted) == accepted;
+                && (!culling || shouldCullOverflow(player, player.getUniqueId()))
+                && plugin.getNexusAcceptedDepositAmount(player.getUniqueId(), original.getType(), accepted) == reserved;
             return permitted;
         } finally {
             if (!permitted && remaining > 0 && item.isValid()) {
@@ -144,14 +147,15 @@ public class NexusPickupListener implements Listener {
 
         boolean vanillaCouldPickUp = remaining < amount;
         boolean hasProtection = hasPickupProtection();
-        // With room and Bukkit listeners, let the native pickup report what fits once and reconcile afterward.
-        if (vanillaCouldPickUp ? hasProtection : action == Action.VOID) return;
+        // A listener is not a veto. Offer the reserved quantity before vanilla inserts anything.
+        if (action == Action.VOID && (!vanillaCouldPickUp || hasProtection)) return;
+        boolean culling = vanillaCouldPickUp && shouldCullOverflow(player, player.getUniqueId());
         ItemStack original = stack.clone();
         IntPredicate takeGround = handled -> {
             // This runs only after transfer admission for a deposit. Paper still holds the original stack.
             if (!sameDrop(player, item, original)) return false;
             event.setCancelled(true);
-            if (hasProtection && !permitsDirectDeposit(player, item, original, handled)) return false;
+            if (hasProtection && !permitsDirectDeposit(player, item, original, handled, culling)) return false;
             if (handled == amount) item.remove();
             else item.setItemStack(withAmount(original, amount - handled));
             return true;
@@ -176,16 +180,39 @@ public class NexusPickupListener implements Listener {
         if (stack.getAmount() <= 0 || stack.getType().isAir() || remaining < 0) return;
         Action action = actionFor(player, stack);
         if (action == Action.VANILLA) return;
-        // Reconcile a native pickup if the direct route yielded to protection or a later attempt listener.
-        if (runsAfterAttemptListeners() && !hasPickupProtection()) return;
+        // A failed direct admission must leave vanilla in sole control of this pickup.
+        if (runsAfterAttemptListeners() && (action == Action.DEPOSIT || !hasPickupProtection())) return;
         if (action == Action.DEPOSIT && !shouldCullOverflow(player, player.getUniqueId())
             && plugin.getNexusAcceptedDepositAmount(player.getUniqueId(), stack.getType(), stack.getAmount()) == 0) {
+            return;
+        }
+
+        // Spigot lacks the attempt event. Once all vetoes have run, cancel insertion and
+        // replace the entity stack so CraftBukkit can safely restore its original stack reference.
+        if (action == Action.DEPOSIT && runsAfterPickupListeners() && canAttempt(player, item)) {
+            int amount = Math.addExact(stack.getAmount(), remaining);
+            deposit(player, item, stack.getType(), amount, true, handled -> {
+                if (event.isCancelled() || !sameDrop(player, item, stack)) return false;
+                event.setCancelled(true);
+                if (handled == amount) item.remove();
+                else item.setItemStack(withAmount(stack, amount - handled));
+                return true;
+            });
             return;
         }
 
         if (pending.isEmpty()) plugin.getServer().getScheduler().runTask(plugin, this::finishPickups);
         pending.addLast(new Pickup(event, player, item, stack, remaining,
             matchingAmounts(player.getInventory(), stack), action));
+    }
+
+    private boolean runsAfterPickupListeners() {
+        var listeners = EntityPickupItemEvent.getHandlerList().getRegisteredListeners();
+        for (int i = listeners.length - 1; i >= 0; i--) {
+            Listener listener = listeners[i].getListener();
+            if (!(listener instanceof BedrockNexusAppearance)) return listener == this;
+        }
+        return false;
     }
 
     private void finishPickups() {
@@ -307,19 +334,24 @@ public class NexusPickupListener implements Listener {
             && plugin.getStorageManager().matchesTrashFilter(uuid, stack)) {
             return Action.VOID;
         }
-        if (!plugin.isWorldGroupAutodepositAllowed(player) || !plugin.isNexusStorableItem(stack)) return Action.VANILLA;
-        if (!player.hasPermission("blocknexus.autodeposit")) return Action.VANILLA;
+        if (!plugin.isNexusStorableItem(stack) || !canAutoDeposit(player, material)) return Action.VANILLA;
+        return player.getGameMode() == GameMode.CREATIVE ? Action.VOID : Action.DEPOSIT;
+    }
+
+    boolean canAutoDeposit(Player player, Material material) {
+        UUID uuid = player.getUniqueId();
+        if (!plugin.isWorldGroupAutodepositAllowed(player)) return false;
+        if (!player.hasPermission("blocknexus.autodeposit")) return false;
 
         var tracking = plugin.getNexusTrackingManager();
         if (tracking != null && tracking.isPlayerSelectableTrackingEnabled()) {
             String group = plugin.getWorldGroupName(player);
-            if (!tracking.hasPlayerBinding(group, uuid, material, plugin.unlockedNodes(group, uuid))) return Action.VANILLA;
+            if (!tracking.hasPlayerBinding(group, uuid, material, plugin.unlockedNodes(group, uuid))) return false;
         } else if (!plugin.isPersonalServerBinMaterial(material)) {
-            return Action.VANILLA;
+            return false;
         }
 
-        if (!hasAnyNormalNexus(player, uuid)) return Action.VANILLA;
-        return player.getGameMode() == GameMode.CREATIVE ? Action.VOID : Action.DEPOSIT;
+        return hasAnyNormalNexus(player, uuid);
     }
 
     private boolean shouldCullOverflow(Player player, UUID uuid) {
