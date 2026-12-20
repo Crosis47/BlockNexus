@@ -48,9 +48,12 @@ public class NexusGUI implements Listener {
     private static final int BOTTOM_ROW_PREVIOUS_PAGE_SLOT = 5;
     private static final int BOTTOM_ROW_NEXT_PAGE_SLOT = 6;
     private static final int TRASH_FILTER_SIZE = 54;
+    private static final int FILTER_PAGE_SIZE = TRASH_FILTER_SIZE - 9;
+    private static final int FILTER_PREVIOUS = FILTER_PAGE_SIZE + BOTTOM_ROW_PREVIOUS_PAGE_SLOT;
+    private static final int FILTER_NEXT = FILTER_PAGE_SIZE + BOTTOM_ROW_NEXT_PAGE_SLOT;
     private static final int TRASH_FILTER_BACK_SLOT = TRASH_FILTER_SIZE - 1;
     private static final String VOID_FILTER_SCOPE = "Applies in all world groups that allow the Void Filter.";
-    private static final String VOID_FILTER_MATCH = "Matches item type and all item data, regardless of stack size.";
+    private static final String VOID_FILTER_MATCH = "Matches by type only, even damaged or enchanted items.";
     private static final List<String> LOCKED_BIN_DORMANT_LINES = List.of(
         "\u00A78\u00A7oThe node lies dormant behind the seal.",
         "\u00A78\u00A7oThis node remains dormant.",
@@ -709,6 +712,9 @@ public class NexusGUI implements Listener {
 
         private final int personalPage;
 
+        private int filterPage;
+        private int pageCount;
+
         private VoidFilterView(NexusMenuSession session, boolean bedrock, boolean withdrawing, int personalPage) {
             this.session = session;
             this.withdrawing = withdrawing;
@@ -725,12 +731,9 @@ public class NexusGUI implements Listener {
     private void openTrashFilter(Player player, boolean withdrawing, int page) {
         if (!plugin.canUseVoidFilter(player)) return;
         boolean bedrock = BedrockPlayerDetector.isBedrockPlayer(player);
-        Inventory inv = new VoidFilterView(NexusMenuSession.open(plugin, player), bedrock, withdrawing, page).getInventory();
-        StorageManager storage = plugin.getStorageManager();
-        for (int slot = 0; slot < TRASH_FILTER_BACK_SLOT; slot++) {
-            var entry = storage.getTrashFilterEntry(player.getUniqueId(), slot);
-            if (entry != null) inv.setItem(slot, buildTrashFilterEntry(entry));
-        }
+        var filter = new VoidFilterView(NexusMenuSession.open(plugin, player), bedrock, withdrawing, page);
+        Inventory inv = filter.getInventory();
+        renderFilterPage(player.getUniqueId(), filter, 0);
         ItemStack back = backButton("Back to Nexus");
         ItemMeta meta = back.getItemMeta();
         meta.setLore(List.of(VOID_FILTER_SCOPE, VOID_FILTER_MATCH));
@@ -1215,6 +1218,23 @@ public class NexusGUI implements Listener {
         return true;
     }
 
+    private void renderFilterPage(UUID player, VoidFilterView filter, int requestedPage) {
+        StorageManager storage = plugin.getStorageManager();
+        // Keep one spare page after the last occupied slot, including unreadable legacy entries.
+        filter.pageCount = Math.max(2, storage.lastTrashFilterSlot(player) / FILTER_PAGE_SIZE + 2);
+        filter.filterPage = Math.min(requestedPage, filter.pageCount - 1);
+        Inventory inventory = filter.getInventory();
+        int offset = filter.filterPage * FILTER_PAGE_SIZE;
+        for (int cell = 0; cell < FILTER_PAGE_SIZE; cell++) {
+            var entry = storage.getTrashFilterEntry(player, offset + cell);
+            inventory.setItem(cell, entry == null ? null : buildTrashFilterEntry(entry));
+        }
+        inventory.setItem(FILTER_PAGE_SIZE + 4, menuItem(Material.PAPER,
+            "Page " + (filter.filterPage + 1) + " of " + filter.pageCount, "All pages filter pickups."));
+        inventory.setItem(FILTER_PREVIOUS, filter.filterPage > 0 ? menuItem(Material.ARROW, "Previous page") : null);
+        inventory.setItem(FILTER_NEXT, filter.filterPage + 1 < filter.pageCount ? menuItem(Material.ARROW, "Next page") : null);
+    }
+
     private void handleTrashFilterInventoryClick(InventoryClickEvent event, Player player, VoidFilterView filter) {
         InventoryView view = event.getView();
         int rawSlot = event.getRawSlot();
@@ -1236,7 +1256,17 @@ public class NexusGUI implements Listener {
                 : "\u00A77A Void Filter edit is still saving.");
             return;
         }
-        var current = storage.getTrashFilterEntry(playerId, rawSlot);
+        if (rawSlot >= FILTER_PAGE_SIZE) {
+            if (!isEmpty(cursor)) return;
+            if (rawSlot == FILTER_PREVIOUS && filter.filterPage > 0) {
+                renderFilterPage(playerId, filter, filter.filterPage - 1);
+            } else if (rawSlot == FILTER_NEXT && filter.filterPage + 1 < filter.pageCount) {
+                renderFilterPage(playerId, filter, filter.filterPage + 1);
+            }
+            return;
+        }
+        int slot = filter.filterPage * FILTER_PAGE_SIZE + rawSlot;
+        var current = storage.getTrashFilterEntry(playerId, slot);
         if (isEmpty(cursor)) {
             if (current == null) return;
             ItemStack sample = current.sample();
@@ -1244,7 +1274,7 @@ public class NexusGUI implements Listener {
                 player.sendMessage("\u00A77Make room in your inventory to remove this Void Filter entry.");
                 return;
             }
-            queueTrashFilterEdit(player, view, rawSlot, current, null);
+            queueTrashFilterEdit(player, view, slot, current, null);
             return;
         }
 
@@ -1258,7 +1288,7 @@ public class NexusGUI implements Listener {
             return;
         }
         if (current != null && current.isActive() && !current.matches(cursor)) {
-            player.sendMessage("\u00A75This item differs from the saved sample. Choose another slot.");
+            player.sendMessage("\u00A75This slot filters a different item type. Choose another slot.");
             return;
         }
 
@@ -1271,7 +1301,7 @@ public class NexusGUI implements Listener {
             player.sendMessage("\u00A75Surrendered 1 × " + prettyName(material) + " to the void.");
             return;
         }
-        queueTrashFilterEdit(player, view, rawSlot, current, cursor.clone());
+        queueTrashFilterEdit(player, view, slot, current, cursor.clone());
     }
 
     private void queueTrashFilterEdit(Player player, InventoryView view, int slot, StorageManager.TrashFilterEntry expected,
@@ -1299,7 +1329,7 @@ public class NexusGUI implements Listener {
             var refund = storage.trashFilterReturn(write.custodyId());
             if (result == StorageManager.TrashFilterResult.COMMITTED) {
                 int delivered = returnTrashFilterSample(online, refund);
-                publishTrashFilterEdit(online, slot, expected, sample, returned, delivered);
+                publishTrashFilterEdit(online, expected, sample, returned, delivered);
                 return;
             }
             if (refund != null) {
@@ -1334,15 +1364,14 @@ public class NexusGUI implements Listener {
         }
     }
 
-    private void publishTrashFilterEdit(Player online, int slot, StorageManager.TrashFilterEntry expected,
+    private void publishTrashFilterEdit(Player online, StorageManager.TrashFilterEntry expected,
                                         ItemStack sample, ItemStack returned, int delivered) {
         if (online == null) return;
         UUID playerId = online.getUniqueId();
         InventoryView current = online.getOpenInventory();
-        if (current.getTopInventory().getHolder() instanceof VoidFilterView
+        if (current.getTopInventory().getHolder() instanceof VoidFilterView filter
             && canDispatchPersonal(online, current) && plugin.canUseVoidFilter(online)) {
-            var entry = plugin.getStorageManager().getTrashFilterEntry(playerId, slot);
-            current.getTopInventory().setItem(slot, entry == null ? null : buildTrashFilterEntry(entry));
+            renderFilterPage(playerId, filter, filter.filterPage);
         }
 
         if (sample != null) {

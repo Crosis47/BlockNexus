@@ -161,7 +161,7 @@ class PaperSmokeIT {
                 "CUSTODY_CURSOR_RESTORE_PASS", "CUSTODY_REPLACED_PASS", "CUSTODY_CURSOR_PASS", "CUSTODY_EXTERNAL_PASS",
                 "CUSTODY_LATE_EXTERNAL_PASS", "CUSTODY_CANCELLED_PLAYER_DROP_PASS",
                 "CUSTODY_CANCELLED_DROP_PASS", "CUSTODY_RETRY_PASS", "CUSTODY_JOIN_2_PASS", "CUSTODY_JOIN_3_PASS",
-                "LONG_LEADERBOARD_COMMANDS_PASS", "VOID_FILTER_INACTIVE_PASS", "VOID_FILTER_EXACT_MATCH_PASS", "VOID_FILTER_MATERIAL_BUCKET_PASS",
+                "LONG_LEADERBOARD_COMMANDS_PASS", "VOID_FILTER_INACTIVE_PASS", "VOID_FILTER_TYPE_MATCH_PASS", "VOID_FILTER_MATERIAL_BUCKET_PASS",
                 "VOID_FILTER_LIVE_POLICY_PASS", "VOID_FILTER_SLOW_SAVE_AND_COMPETING_EDITS_PASS",
                 "VOID_FILTER_FAILED_WRITES_PASS", "VOID_FILTER_ROW_CONFLICT_PASS", "VOID_FILTER_SLOW_CLEAR_PASS",
                 "VOID_FILTER_CHANGED_GROUP_PASS", "VOID_FILTER_WRITER_QUEUE_AND_CLOSED_MENU_PASS",
@@ -326,6 +326,10 @@ class PaperSmokeIT {
                 row.setString(3, "FEATHER");
                 row.setString(4, "item:\n  ==: org.bukkit.inventory.ItemStack\n  v: 4189\n  type: FEATHER\n");
                 row.executeUpdate();
+                row.setInt(2, 52);
+                row.setString(3, "BRICK");
+                row.setString(4, "item:\n  ==: org.bukkit.inventory.ItemStack\n  v: 4189\n  type: BRICK\n");
+                row.executeUpdate();
                 row.setInt(2, 4);
                 row.setString(3, "GUNPOWDER");
                 row.setBytes(4, CORRUPT_ENCODING);
@@ -357,6 +361,8 @@ class PaperSmokeIT {
                 assertTrue(rows.next());
                 assertEquals(6, rows.getInt(1));
                 assertArrayEquals(CORRUPT_SAMPLE, rows.getBytes(2));
+                assertTrue(rows.next());
+                assertEquals(52, rows.getInt(1));
                 assertFalse(rows.next());
             }
         }

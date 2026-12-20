@@ -98,12 +98,8 @@ public class StorageManager {
         }
 
         boolean matches(ItemStack item) {
-            List<TrashFilterEntry> samples = activeByMaterial.get(item.getType());
-            if (samples == null) return false;
-            for (TrashFilterEntry entry : samples) {
-                if (entry.matches(item)) return true;
-            }
-            return false;
+            // Older filters may have several returnable samples for one material.
+            return activeByMaterial.containsKey(item.getType());
         }
     }
 
@@ -118,7 +114,7 @@ public class StorageManager {
         }
 
         boolean matches(ItemStack item) {
-            return isActive() && sample.isSimilar(item);
+            return isActive() && item != null && sample.getType() == item.getType();
         }
     }
     enum TrashFilterResult { COMMITTED, CANCELLED, CONFLICT, FAILED, UNCONFIRMED }
@@ -775,6 +771,11 @@ public class StorageManager {
     TrashFilterEntry getTrashFilterEntry(UUID player, int slot) {
         PlayerFilter filter = trashFilterCache.get(player);
         return filter == null ? null : filter.slots.get(slot);
+    }
+
+    int lastTrashFilterSlot(UUID player) {
+        PlayerFilter filter = trashFilterCache.get(player);
+        return filter == null ? -1 : java.util.Collections.max(filter.slots.keySet());
     }
 
     boolean matchesTrashFilter(UUID player, ItemStack item) {

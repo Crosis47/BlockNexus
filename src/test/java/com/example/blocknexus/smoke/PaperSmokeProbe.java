@@ -4224,7 +4224,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             var top = view.getTopInventory();
             var rules = top.getItem(top.getSize() - 1).getItemMeta().getLore();
             check(rules.stream().anyMatch(line -> line.contains("all world groups"))
-                && rules.stream().anyMatch(line -> line.contains("all item data")), "missing scope or match rules");
+                && rules.stream().anyMatch(line -> line.contains("by type only")), "missing scope or match rules");
             for (int slot : new int[]{0, 1, 2, 4, 6}) {
                 check(top.getItem(slot).getType() == Material.BARRIER, "unreadable row did not render inactive at " + slot);
             }
@@ -4251,7 +4251,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
 
             view.setCursor(voidFilterSample("different", 2));
             menuClick(view, 0, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
-            check(view.getCursor().equals(voidFilterSample("different", 2)), "differing offer lost items");
+            check(view.getCursor().equals(voidFilterSample("different", 1)), "different metadata should still void one item");
             view.setCursor(voidFilterSample("saved", 2));
             menuClick(view, 0, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
             check(view.getCursor().equals(sample), "matching manual offer did not consume one item");
@@ -4261,10 +4261,10 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                 check(top.getItem(1) == null && invCount(Material.STRING) == 0, "clear fabricated a return item or kept the row");
                 runVoidFilterCases(List.of(
                     new FilterCheck("repaired exact sample", voidFilterSample("saved", 5), 0),
-                    new FilterCheck("plain item with the same type", new ItemStack(Material.ROTTEN_FLESH, 3), 3),
-                    new FilterCheck("different custom data with the same display name", voidFilterSample("different", 3), 3)
+                    new FilterCheck("plain item with the same type", new ItemStack(Material.ROTTEN_FLESH, 3), 0),
+                    new FilterCheck("different custom data with the same display name", voidFilterSample("different", 3), 0)
                 ).iterator(), () -> {
-                    getLogger().info("VOID_FILTER_EXACT_MATCH_PASS");
+                    getLogger().info("VOID_FILTER_TYPE_MATCH_PASS");
                     checkSameMaterialFilterSamples(view, () -> checkVoidFilterPolicy(view));
                 });
             });
@@ -4272,27 +4272,56 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     }
 
     private void checkSameMaterialFilterSamples(InventoryView view, Runnable complete) {
-        ItemStack original = voidFilterSample("saved", 1);
-        ItemStack alternate = voidFilterSample("coexisting", 1);
+        var top = view.getTopInventory();
+        check(top.getItem(50) == null && top.getItem(51).getType() == Material.ARROW, "first page arrows");
+        menuClick(view, 51, ClickType.LEFT, InventoryAction.PICKUP_ALL, false);
+        check(top.getItem(7).getType() == Material.BRICK && top.getItem(0) == null, "legacy slot 52 missing on page two");
+        menuClick(view, 51, ClickType.LEFT, InventoryAction.PICKUP_ALL, false);
+        check(top.getItem(51) == null && top.getItem(7) == null, "expected a blank third page");
+        ItemStack alternate = voidFilterSample("alternate", 1);
         view.setCursor(alternate.clone());
         check(menuClick(view, 5, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false),
             "offering the second sample escaped the Void Filter");
+        check(view.getCursor().getType().isAir() && view.getTopInventory().getItem(5) == null
+            && !voidFilterPending() && voidFilterMatches(alternate), "duplicate type created another entry");
+        check(!Boolean.TRUE.equals(networkCall(nexus.getStorageManager(), "matchesTrashFilter",
+            new Class<?>[]{UUID.class, ItemStack.class}, UUID.randomUUID(), alternate)),
+            "sample matched another player's filter");
+
+        ItemStack sword = new ItemStack(Material.IRON_SWORD);
+        view.setCursor(sword.clone());
+        menuClick(view, 50, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
+        check(view.getCursor().equals(sword) && top.getItem(7) == null, "footer consumed or moved the offer");
+        menuClick(view, 5, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
         awaitVoidFilterWrite(80, () -> {
-            check(voidFilterMatches(original) && voidFilterMatches(alternate),
-                "same-material filter samples did not stay independently active");
-            var fixture = nexus.getStorageManager();
-            check(!Boolean.TRUE.equals(networkCall(fixture, "matchesTrashFilter",
-                new Class<?>[]{UUID.class, ItemStack.class}, UUID.randomUUID(), alternate)),
-                "sample matched another player's filter");
-            view.setCursor(null);
-            check(menuClick(view, 5, ClickType.LEFT, InventoryAction.PICKUP_ALL, false),
-                "clearing the second sample escaped the Void Filter");
-            awaitVoidFilterWrite(80, () -> {
-                check(voidFilterMatches(original) && !voidFilterMatches(alternate),
-                    "clearing a sample removed the other sample in its material bucket");
-                check(player.getInventory().removeItem(alternate).isEmpty(), "cleared filter sample was not returned");
-                getLogger().info("VOID_FILTER_MATERIAL_BUCKET_PASS");
-                complete.run();
+            check(top.getItem(5).getType() == Material.IRON_SWORD && top.getItem(51) != null, "missing spare page");
+            menuClick(view, 50, ClickType.LEFT, InventoryAction.PICKUP_ALL, false);
+            check(top.getItem(7).getType() == Material.BRICK && top.getItem(5) == null, "page contents leaked");
+            ItemStack damaged = sword.clone();
+            var meta = (org.bukkit.inventory.meta.Damageable) damaged.getItemMeta();
+            meta.setDamage(17);
+            damaged.setItemMeta(meta);
+            ItemStack enchanted = sword.clone();
+            enchanted.addEnchantment(Enchantment.MENDING, 1);
+            runVoidFilterCases(List.of(
+                new FilterCheck("damaged sword", damaged, 0),
+                new FilterCheck("enchanted sword", enchanted, 0),
+                new FilterCheck("different sword material", new ItemStack(Material.GOLDEN_SWORD), 1)
+            ).iterator(), () -> {
+                menuClick(view, 51, ClickType.LEFT, InventoryAction.PICKUP_ALL, false);
+                check(top.getItem(5).getType() == Material.IRON_SWORD, "page three lost its sample");
+                menuClick(view, 5, ClickType.LEFT, InventoryAction.PICKUP_ALL, false);
+                awaitVoidFilterWrite(80, () -> {
+                    check(!voidFilterMatches(damaged) && voidFilterMatches(alternate)
+                        && player.getInventory().removeItem(sword).isEmpty(), "clearing the sword filter failed");
+                    check(top.getItem(5) == null && top.getItem(51) == null, "empty trailing page remained");
+                    menuClick(view, 50, ClickType.LEFT, InventoryAction.PICKUP_ALL, false);
+                    menuClick(view, 50, ClickType.LEFT, InventoryAction.PICKUP_ALL, false);
+                    check(top.getItem(0).getType() == Material.ROTTEN_FLESH, "first page did not refresh");
+                    getLogger().info("VOID_FILTER_PAGES_PASS");
+                    getLogger().info("VOID_FILTER_MATERIAL_BUCKET_PASS");
+                    complete.run();
+                });
             });
         });
     }
@@ -4353,18 +4382,18 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     }
 
     private void checkSlowVoidFilterSave(InventoryView view) {
-        ItemStack sample = voidFilterSample("slow write", 1);
+        ItemStack sample = voidFilterSample(Material.FLINT, "slow write", 1);
         withLockedDatabase("Void Filter save", 24, () -> {
-            view.setCursor(voidFilterSample("slow write", 3));
+            view.setCursor(voidFilterSample(Material.FLINT, "slow write", 3));
             check(menuClick(view, 7, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false), "save click escaped the menu");
-            check(voidFilterPending() && view.getCursor().equals(voidFilterSample("slow write", 2)),
+            check(voidFilterPending() && view.getCursor().equals(voidFilterSample(Material.FLINT, "slow write", 2)),
                 "save did not reserve exactly one item");
             menuClick(view, 7, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
             menuClick(view, 8, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
         }, () -> {
             check(voidFilterPending() && !voidFilterMatches(sample) && view.getTopInventory().getItem(7) == null,
                 "pending save published an active filter");
-            check(view.getTopInventory().getItem(8) == null && view.getCursor().equals(voidFilterSample("slow write", 2)),
+            check(view.getTopInventory().getItem(8) == null && view.getCursor().equals(voidFilterSample(Material.FLINT, "slow write", 2)),
                 "a competing edit changed the reservation");
         }, () -> awaitVoidFilterWrite(80, () -> {
             check(voidFilterMatches(sample) && view.getTopInventory().getItem(7).getType() == sample.getType()
@@ -4382,7 +4411,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             "CREATE TRIGGER smoke_filter_delete BEFORE DELETE ON nexus_trash_filter WHEN OLD.slot=7 BEGIN SELECT RAISE(ABORT, 'filter clear fixture'); END"
         ), () -> {
             player.sendMessage("Void Filter failure check begins");
-            ItemStack rejected = voidFilterSample("write failure", 2);
+            ItemStack rejected = voidFilterSample(Material.CLAY_BALL, "write failure", 2);
             assertRejectedFilterOffer(view, 9, rejected, null, () ->
                 assertRejectedFilterOffer(view, 6, rejected, Material.BARRIER, () -> {
                     view.setCursor(null);
@@ -4441,7 +4470,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
 
     private void checkVoidFilterGroupChange(InventoryView view) {
         String world = player.getWorld().getName();
-        ItemStack sample = voidFilterSample("changed group", 2);
+        ItemStack sample = voidFilterSample(Material.FLINT, "changed group", 2);
         withLockedDatabase("Void Filter scope change", 24, () -> {
             view.setCursor(sample.clone());
             menuClick(view, 9, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
@@ -4469,7 +4498,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             }
         });
         long started = System.nanoTime();
-        ItemStack sample = voidFilterSample("queued menu close", 1);
+        ItemStack sample = voidFilterSample(Material.FLINT, "queued menu close", 1);
         view.setCursor(sample.clone());
         menuClick(view, 9, ClickType.LEFT, InventoryAction.SWAP_WITH_CURSOR, false);
         check(voidFilterPending(), "edit did not enter the ordered writer queue");
@@ -4489,7 +4518,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
 
     private void checkDeferredFilterReturn() {
         var view = player.getOpenInventory();
-        var sample = voidFilterSample(DEFERRED_FILTER_SAMPLE, 1);
+        var sample = voidFilterSample(Material.FLINT, DEFERRED_FILTER_SAMPLE, 1);
         var writer = (ExecutorService) networkCall(nexus.getStorageManager(), "databaseWriter", new Class<?>[0]);
         AtomicBoolean lostOfferAck = new AtomicBoolean();
         awaitFixtureWriter(writer, () -> dropFilterCommitAcknowledgement(writer, lostOfferAck));
@@ -4521,7 +4550,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
 
     private void checkDeferredFilterReturnOnJoin() {
         run("Void Filter return after restart, join " + joins, () -> {
-            ItemStack sample = voidFilterSample(DEFERRED_FILTER_SAMPLE, 1);
+            ItemStack sample = voidFilterSample(Material.FLINT, DEFERRED_FILTER_SAMPLE, 1);
             if (joins == 1) {
                 check(player.getInventory().firstEmpty() == -1 && countSimilar(sample) == 0
                     && pendingFilterReturnCount() == 1, "full inventory stranded or duplicated the sample on restart");
@@ -4644,7 +4673,11 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
     }
 
     private static ItemStack voidFilterSample(String identity, int amount) {
-        ItemStack stack = new ItemStack(Material.ROTTEN_FLESH, amount);
+        return voidFilterSample(Material.ROTTEN_FLESH, identity, amount);
+    }
+
+    private static ItemStack voidFilterSample(Material type, String identity, int amount) {
+        ItemStack stack = new ItemStack(type, amount);
         var meta = stack.getItemMeta();
         meta.setDisplayName("Void Filter smoke sample");
         meta.getPersistentDataContainer().set(IDENTITY, PersistentDataType.STRING, identity);
@@ -4659,7 +4692,7 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             matches.setAccessible(true);
             UUID id = UUID.nameUUIDFromBytes("OfflinePlayer:NexusProbe".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             check(Boolean.TRUE.equals(matches.invoke(storage, id, voidFilterSample("saved", 5)))
-                && Boolean.FALSE.equals(matches.invoke(storage, id, voidFilterSample("different", 5)))
+                && Boolean.TRUE.equals(matches.invoke(storage, id, voidFilterSample("different", 5)))
                 && Boolean.FALSE.equals(matches.invoke(storage, id, new ItemStack(Material.STRING))),
                 "filter repair or clear did not survive storage restart");
             getLogger().info("VOID_FILTER_RESTART_PASS");
