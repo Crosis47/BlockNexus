@@ -332,7 +332,7 @@ public class NexusPickupListener implements Listener {
         if (plugin.canUseVoidFilter(player) && NexusPlugin.isVoidFilterMaterial(material)
             && !NexusItem.isNexusItem(stack) && !NexusPlacementListener.isPlacementPreview(stack)
             && plugin.getStorageManager().matchesTrashFilter(uuid, stack)) {
-            return Action.VOID;
+            return hasAnyNormalNexus(player, uuid) ? Action.VOID : Action.VANILLA;
         }
         if (!plugin.isNexusStorableItem(stack) || !canAutoDeposit(player, material)) return Action.VANILLA;
         return player.getGameMode() == GameMode.CREATIVE ? Action.VOID : Action.DEPOSIT;

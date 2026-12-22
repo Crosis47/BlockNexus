@@ -164,7 +164,7 @@ With a compatible SmartPack build installed, manual and automatic inventory pack
 
 ## Void Filter
 
-Open **Void Filter** from the Nexus footer and offer one item in an empty slot. Use the arrows with an empty cursor to change pages. Each page holds 45 samples. You start with two pages, and saving a sample on the last page adds another. All pages stay active.
+Open **Void Filter** from the Nexus footer and offer one item in an empty slot. Use the arrows with an empty cursor to change pages. Each page holds 45 samples. You start with two pages, and saving a sample on the last page adds another. All pages filter pickups while you carry a Nexus, including while using it to place blocks. Putting it away pauses filtering without removing your samples.
 
 The filter destroys pickups of that item type regardless of durability, enchantments, names, custom data, or stack size. This applies to existing entries too. If you have multiple samples of one type, remove all of them to stop filtering that type. An extra offer that matches a saved sample voids one item per click. Click an active entry with an empty cursor to get its saved sample back and remove the entry. The entry stays active if the full sample cannot fit in your inventory.
 

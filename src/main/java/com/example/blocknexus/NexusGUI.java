@@ -740,7 +740,7 @@ public class NexusGUI implements Listener {
         back.setItemMeta(meta);
         inv.setItem(TRASH_FILTER_BACK_SLOT, back);
         player.openInventory(inv);
-        player.sendMessage("\u00A77Void Filter destroys matching pickups. " + VOID_FILTER_SCOPE);
+        player.sendMessage("\u00A77Void Filter destroys matching pickups while you carry a Nexus. " + VOID_FILTER_SCOPE);
         player.sendMessage("\u00A77" + VOID_FILTER_MATCH);
         NexusSounds.playNexusOpen(player);
     }
@@ -1230,7 +1230,7 @@ public class NexusGUI implements Listener {
             inventory.setItem(cell, entry == null ? null : buildTrashFilterEntry(entry));
         }
         inventory.setItem(FILTER_PAGE_SIZE + 4, menuItem(Material.PAPER,
-            "Page " + (filter.filterPage + 1) + " of " + filter.pageCount, "All pages filter pickups."));
+            "Page " + (filter.filterPage + 1) + " of " + filter.pageCount, "All pages work while you carry a Nexus."));
         inventory.setItem(FILTER_PREVIOUS, filter.filterPage > 0 ? menuItem(Material.ARROW, "Previous page") : null);
         inventory.setItem(FILTER_NEXT, filter.filterPage + 1 < filter.pageCount ? menuItem(Material.ARROW, "Next page") : null);
     }

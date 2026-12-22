@@ -4334,6 +4334,10 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
         PermissionAttachment access = player.addAttachment(this, "blocknexus.void-filter", true);
         ItemStack sample = voidFilterSample("saved", 3);
         runVoidFilterCases(List.of(
+            new FilterCheck("Nexus put away", sample, 3, () -> player.getInventory().clear()),
+            new FilterCheck("Nexus removed during pickup", sample, 3, () ->
+                afterPickupObservation = () -> player.getInventory().clear(17)),
+            new FilterCheck("Nexus carried again", sample, 0),
             new FilterCheck("filter permission removed", sample, 3, () -> {
                 access.setPermission("blocknexus.void-filter", false);
                 assertVoidFilterEditDenied(view);
@@ -4654,8 +4658,9 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
             return;
         }
         FilterCheck test = cases.next();
-        test.setup().run();
         player.getInventory().clear();
+        player.getInventory().setItem(17, NexusItem.create());
+        test.setup().run();
         pickups.clear();
         ground = arena.getWorld().dropItem(arena, test.stack().clone(), item -> {
             item.setVelocity(new Vector());

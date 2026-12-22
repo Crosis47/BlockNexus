@@ -24,7 +24,7 @@ public class NexusInstructionsGUI {
         The Nexus opens in placement selection. Tap a bound node with an empty cursor to equip its block. An empty node takes matching blocks from your inventory if it can. Place the glinting block as usual to build from storage.
 
         Void Filter
-        Tap the campfire to open Void Filter. Use the arrows with an empty cursor to change pages. All pages stay active. Offer one item in an empty slot to filter pickups of that type, including damaged and enchanted items, in every world group that allows the filter. Tap the saved item with an empty cursor to return it to your inventory. Extra offers that match the sample are voided one item per tap.
+        Tap the campfire to open Void Filter. Use the arrows with an empty cursor to change pages. All pages work while you carry a Nexus. Offer one item in an empty slot to filter pickups of that type, including damaged and enchanted items, in every world group that allows the filter. Tap the saved item with an empty cursor to return it to your inventory. Extra offers that match the sample are voided one item per tap.
 
         Node Networking
         Use Node Networking to invite another player. Connected nodes glint, and the Invitations paper glints when an invite is pending. Accepting connects both nodes and merges their networks if both are already connected. Any member can send an invitation.
@@ -77,7 +77,7 @@ public class NexusInstructionsGUI {
                 "\u00A77Upgrade the Nexus to unlock more nodes.",
                 "\u00A77Click the campfire to open Void Filter.",
                 "\u00A77Filter by item type, even damaged or enchanted items.",
-                "\u00A77Use the arrows to change pages. All pages stay active.",
+                "\u00A77All pages work while you carry a Nexus.",
                 "\u00A77Click a saved item to take it back.",
                 "\u00A7dNode Networking",
                 "\u00A77Invite players to connect nodes or merge networks."
