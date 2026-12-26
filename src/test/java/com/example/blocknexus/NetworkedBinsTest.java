@@ -36,6 +36,14 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.*;
 
 class NetworkedBinsTest {
+    @Test
+    void memberAdjustmentsReconcileCurrentBalanceWithNetworkHistory() {
+        var history = new NetworkedBins.Activity(1297, 760);
+        assertEquals("+395", new NetworkedBinsGUI.MemberBalance(history, 932).adjustments());
+        assertEquals("0", new NetworkedBinsGUI.MemberBalance(history, 537).adjustments());
+        assertEquals("-541", new NetworkedBinsGUI.MemberBalance(history, -4).adjustments());
+    }
+
     @TempDir
     Path folder;
 

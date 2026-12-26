@@ -121,7 +121,12 @@ final class NetworkedBinsGUI implements Listener {
     }
 
     private record NodeBalance(boolean linked, long total, int own) {}
-    private record MemberBalance(NetworkedBins.Activity activity, int own) {}
+    record MemberBalance(NetworkedBins.Activity activity, int own) {
+        String adjustments() {
+            long difference = own - (activity.deposited() - activity.withdrawn());
+            return difference > 0 ? "+" + difference : Long.toString(difference);
+        }
+    }
     private record MemberPage(Material material, NetworkedBins.Bin bin, UUID network, List<UUID> visibleMembers) {}
     private record OverdraftMessage(String headline, String introduction, String contribution) {}
 
@@ -285,6 +290,7 @@ final class NetworkedBinsGUI implements Listener {
             "\u00A7r\u00A77Network history (includes merges)",
             "\u00A7r\u00A75Deposited: \u00A7f" + balance.activity().deposited(),
             "\u00A7r\u00A75Withdrawn: \u00A7f" + balance.activity().withdrawn(),
+            "\u00A7r\u00A75Adjustments: \u00A7f" + balance.adjustments(),
             "\u00A7r\u00A75Balance: " + (balance.own() < 0 ? "\u00A7c" : "\u00A7f") + balance.own());
     }
 

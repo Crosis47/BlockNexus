@@ -2838,9 +2838,9 @@ public final class PaperSmokeProbe extends JavaPlugin implements Listener {
                     .filter(item -> item != null && item.getType() == Material.PLAYER_HEAD)
                     .map(item -> item.getItemMeta().getLore().stream().map(ChatColor::stripColor).toList()).toList();
                 String history = "Network history (includes merges)";
-                check(lore.contains(List.of(history, "Deposited: 10", "Withdrawn: 3", "Balance: 7"))
-                    && lore.contains(List.of(history, "Deposited: 15", "Withdrawn: 0", "Balance: 15"))
-                    && lore.contains(List.of(history, "Deposited: 0", "Withdrawn: 4", "Balance: -4")),
+                check(lore.contains(List.of(history, "Deposited: 10", "Withdrawn: 3", "Adjustments: 0", "Balance: 7"))
+                    && lore.contains(List.of(history, "Deposited: 15", "Withdrawn: 0", "Adjustments: 0", "Balance: 15"))
+                    && lore.contains(List.of(history, "Deposited: 0", "Withdrawn: 4", "Adjustments: 0", "Balance: -4")),
                     "merged member tooltips lost activity or changed signed balances: " + lore);
                 getLogger().info("NETWORK_MERGED_ACTIVITY_PASS");
                 assertAsyncMenuBalances(group, material, lender, complete);
