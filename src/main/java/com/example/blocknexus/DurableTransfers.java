@@ -9,6 +9,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.IntUnaryOperator;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -46,6 +47,8 @@ final class DurableTransfers {
     private final AtomicInteger pending = new AtomicInteger();
     private final AtomicInteger unsealed = new AtomicInteger();
     private boolean ambiguous;
+    // Set only by the FIFO writer, at the failed operation's position. Earlier work must still drain.
+    private volatile boolean replayRequired;
     private boolean applying;
 
     DurableTransfers(TransferOutbox outbox, Executor writer, Committer committer, Logger logger) {
@@ -60,13 +63,44 @@ final class DurableTransfers {
     }
 
     boolean accepting() {
-        return !ambiguous && !applying && unsealed.get() == 0;
+        return !ambiguous && !applying && !replayRequired && unsealed.get() == 0;
+    }
+
+    // Network transactions share our cursor but do not pass through drain().
+    boolean requiresReplay() {
+        return replayRequired;
     }
 
     Result apply(TransferOutbox.Entry plan, IntUnaryOperator effect, Consumer<TransferOutbox.Entry> publish) {
+        return apply(plan, effect, publish, null);
+    }
+
+    Result apply(TransferOutbox.Entry plan, IntUnaryOperator effect, Consumer<TransferOutbox.Entry> publish,
+                 Supplier<CompletableFuture<Void>> save) {
+        return apply(plan, effect, publish, save, null);
+    }
+
+    Result applyInventory(TransferOutbox.Entry plan, IntUnaryOperator effect, Consumer<TransferOutbox.Entry> publish,
+                          Runnable inventorySave) {
+        if (!accepting()) return Result.unavailable();
+        var checkpoint = outbox.inventorySave(inventorySave);
+        try {
+            return apply(plan, effect, publish, null, checkpoint);
+        } finally {
+            try {
+                checkpoint.close();
+            } catch (IOException failure) {
+                logger.log(Level.WARNING, "Could not remove an unused Nexus transfer temporary file.", failure);
+            }
+        }
+    }
+
+    private Result apply(TransferOutbox.Entry plan, IntUnaryOperator effect, Consumer<TransferOutbox.Entry> publish,
+                         Supplier<CompletableFuture<Void>> save, TransferOutbox.InventorySave inventorySave) {
         if (!accepting()) return Result.unavailable();
         try {
-            outbox.prepare(plan);
+            if (inventorySave == null) outbox.prepare(plan);
+            else inventorySave.prepare(plan);
         } catch (IOException e) {
             logger.log(Level.WARNING, "Could not record the Nexus transfer. The inventory effect was skipped.", e);
             return Result.unavailable();
@@ -88,7 +122,8 @@ final class DurableTransfers {
             applying = false;
         }
 
-        return queue(actual, true, publish);
+        if ((save == null && inventorySave == null) || actual.change() == 0) return queue(actual, true, publish);
+        return checkpoint(enqueueObservation(plan), actual, publish, save, inventorySave);
     }
 
     Result record(TransferOutbox.Entry entry, Consumer<TransferOutbox.Entry> publish) {
@@ -103,6 +138,10 @@ final class DurableTransfers {
             logger.log(Level.WARNING, "Could not reserve the Nexus inventory effect (" + plan.context() + ").", failure);
             return null;
         }
+        return enqueueObservation(plan);
+    }
+
+    private Observation enqueueObservation(TransferOutbox.Entry plan) {
         var observation = new Observation(plan, new CompletableFuture<>(), new CompletableFuture<>());
         pending.incrementAndGet();
         writer.execute(() -> dispatchObservation(observation));
@@ -110,6 +149,11 @@ final class DurableTransfers {
     }
 
     Result finish(Observation observation, int used, Consumer<TransferOutbox.Entry> publish) {
+        return finish(observation, used, publish, null);
+    }
+
+    Result finish(Observation observation, int used, Consumer<TransferOutbox.Entry> publish,
+                  Supplier<CompletableFuture<Void>> save) {
         if (observation.outcome().isDone()) throw new IllegalStateException("Nexus use was already settled");
         if (used == 0) {
             try {
@@ -122,10 +166,62 @@ final class DurableTransfers {
             }
         }
         TransferOutbox.Entry actual = observation.plan().withEffect(used);
+        if (save != null && used != 0) return checkpoint(observation, actual, publish, save, null);
         boolean sealed = sealAfterEffect(actual);
         observation.outcome().complete(new Write(actual, sealed));
         publish.accept(actual);
         return new Result(used, Status.RECOVERABLE_PENDING, observation.committed().minimalCompletionStage());
+    }
+
+    // Keep the FIFO position and the unsealed intent until Minecraft has saved the effect.
+    // The save and its completion callback both run on the server thread.
+    private Result checkpoint(Observation observation, TransferOutbox.Entry actual,
+                              Consumer<TransferOutbox.Entry> publish, Supplier<CompletableFuture<Void>> save,
+                              TransferOutbox.InventorySave inventorySave) {
+        applying = true;
+        try {
+            if (actual.change() != observation.plan().change()) {
+                if (inventorySave == null) outbox.prepare(actual);
+                else inventorySave.prepare(actual);
+            }
+            if (inventorySave != null) {
+                observation.outcome().complete(new Write(actual, sealAfterEffect(() -> inventorySave.seal(actual))));
+            } else {
+                var saved = save.get();
+                var candidate = saved instanceof MinecraftSaves.WorldBatch && !saved.isDone()
+                    ? outbox.new WorldCandidate(actual) : null;
+                saved.whenComplete((ignored, failure) -> {
+                    if (failure != null) {
+                        try {
+                            if (candidate != null) candidate.discard(failure);
+                        } finally {
+                            saveFailed(observation, failure);
+                        }
+                    } else {
+                        try {
+                            boolean sealed = candidate == null ? sealAfterEffect(actual) : sealAfterEffect(candidate::publish);
+                            observation.outcome().complete(new Write(actual, sealed));
+                        } catch (RuntimeException unexpected) {
+                            // A callback exception must not leave the FIFO writer waiting forever.
+                            saveFailed(observation, unexpected);
+                        }
+                    }
+                });
+            }
+        } catch (IOException | RuntimeException failure) {
+            saveFailed(observation, failure);
+        } finally {
+            applying = false;
+        }
+        // The items already moved. Never tell a caller to repeat that effect on a save failure.
+        publish.accept(actual);
+        return new Result(Math.abs(actual.change()), Status.RECOVERABLE_PENDING,
+            observation.committed().minimalCompletionStage());
+    }
+
+    private void saveFailed(Observation observation, Throwable failure) {
+        logger.log(Level.SEVERE, "Minecraft save failed for Nexus transfer " + observation.plan().sequence(), failure);
+        leaveUnconfirmed(observation);
     }
 
     void leaveUnconfirmed(Observation observation) {
@@ -146,10 +242,12 @@ final class DurableTransfers {
                 observation.committed().complete(null);
             }
         } catch (InterruptedException interrupted) {
+            replayRequired = true;
             pending.decrementAndGet();
             observation.committed().completeExceptionally(interrupted);
             Thread.currentThread().interrupt();
         } catch (ExecutionException failure) {
+            replayRequired = true;
             pending.decrementAndGet();
             observation.committed().completeExceptionally(failure.getCause());
         }
@@ -176,8 +274,17 @@ final class DurableTransfers {
     }
 
     private boolean sealAfterEffect(TransferOutbox.Entry actual) {
+        return sealAfterEffect(() -> outbox.seal(actual));
+    }
+
+    @FunctionalInterface
+    private interface Seal {
+        void publish() throws IOException;
+    }
+
+    private boolean sealAfterEffect(Seal seal) {
         try {
-            outbox.seal(actual);
+            seal.publish();
             return true;
         } catch (IOException failure) {
             unsealed.incrementAndGet();
@@ -188,6 +295,7 @@ final class DurableTransfers {
 
     private void drain(TransferOutbox.Entry entry, boolean sealed, CompletableFuture<Void> committed) {
         boolean logged = false;
+        boolean acknowledged = false;
         try {
             while (!Thread.currentThread().isInterrupted()) {
                 try {
@@ -196,8 +304,11 @@ final class DurableTransfers {
                         sealed = true;
                         unsealed.decrementAndGet();
                     }
+                    // Even behind a gap, finish sealing the actual quantity for offline replay.
+                    if (replayRequired) return;
                     committer.commit(entry);
                     outbox.acknowledge(entry);
+                    acknowledged = true;
                     committed.complete(null);
                     return;
                 } catch (SQLException | IOException failure) {
@@ -212,14 +323,28 @@ final class DurableTransfers {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } finally {
+            if (!acknowledged) replayRequired = true;
             pending.decrementAndGet();
-            committed.completeExceptionally(new IllegalStateException("Nexus writer stopped; transfer is recoverable"));
+            if (!acknowledged) committed.completeExceptionally(
+                new IllegalStateException("Nexus transfer " + entry.sequence() + " remains in the outbox for recovery"));
         }
     }
 
     static void recover(TransferOutbox outbox, Committer committer) throws IOException, SQLException {
-        for (var file : outbox.ready()) {
-            var transfer = outbox.read(file);
+        recover(outbox, batch -> {}, committer);
+    }
+
+    @FunctionalInterface
+    interface BatchCheck {
+        void verify(java.util.List<TransferOutbox.Entry> batch) throws SQLException;
+    }
+
+    static void recover(TransferOutbox outbox, BatchCheck check, Committer committer) throws IOException, SQLException {
+        // Validate the whole batch before the first SQL claim or evidence deletion.
+        var verified = new java.util.ArrayList<TransferOutbox.Entry>();
+        for (var file : outbox.ready()) verified.add(outbox.read(file));
+        check.verify(verified);
+        for (var transfer : verified) {
             committer.commit(transfer);
             outbox.acknowledge(transfer);
         }

@@ -5,13 +5,11 @@ import org.bukkit.Material;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Cancellable;
-import org.bukkit.event.EventException;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
-import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityPickupItemEvent;
-import org.bukkit.event.player.PlayerEvent;
+import org.bukkit.event.player.PlayerAttemptPickupItemEvent;
 import org.bukkit.event.player.PlayerPickupItemEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
@@ -24,7 +22,6 @@ import java.util.function.IntPredicate;
 
 public class NexusPickupListener implements Listener {
     private final NexusPlugin plugin;
-    private HandlerList attemptHandlers;
     private EntityPickupItemEvent checkingPickup;
     private Deque<Pickup> pending = new ArrayDeque<>();
 
@@ -42,35 +39,18 @@ public class NexusPickupListener implements Listener {
     }
 
     void register() {
-        var manager = plugin.getServer().getPluginManager();
-        manager.registerEvents(this, plugin);
-        try {
-            var type = Class.forName("org.bukkit.event.player.PlayerAttemptPickupItemEvent").asSubclass(PlayerEvent.class);
-            var getItem = type.getMethod("getItem");
-            var getRemaining = type.getMethod("getRemaining");
-            var handlers = (HandlerList) type.getMethod("getHandlerList").invoke(null);
-            manager.registerEvent(type, this, EventPriority.MONITOR, (listener, event) -> {
-                var attempt = (Cancellable) event;
-                if (!runsAfterAttemptListeners()) return;
-                try {
-                    onAttempt(((PlayerEvent) event).getPlayer(), attempt, (Item) getItem.invoke(event),
-                        (int) getRemaining.invoke(event));
-                } catch (ReflectiveOperationException failure) {
-                    throw new EventException(failure);
-                }
-            }, plugin, true);
-            attemptHandlers = handlers;
-        } catch (ClassNotFoundException unsupported) {
-            // Spigot only provides the later pickup events.
-        } catch (ReflectiveOperationException | LinkageError incompatible) {
-            plugin.getLogger().warning("Nexus-first pickup is unavailable on this server. Using the existing pickup flow.");
-        }
+        plugin.getServer().getPluginManager().registerEvents(this, plugin);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onAttemptPickup(PlayerAttemptPickupItemEvent event) {
+        if (!runsAfterAttemptListeners()) return;
+        onAttempt(event.getPlayer(), event, event.getItem(), event.getRemaining());
     }
 
     private boolean runsAfterAttemptListeners() {
-        if (attemptHandlers == null) return false;
         // Another attempt handler still needs the chance to veto before we touch the drop.
-        var listeners = attemptHandlers.getRegisteredListeners();
+        var listeners = PlayerAttemptPickupItemEvent.getHandlerList().getRegisteredListeners();
         return listeners.length != 0 && listeners[listeners.length - 1].getListener() == this;
     }
 
@@ -163,7 +143,7 @@ public class NexusPickupListener implements Listener {
         if (action == Action.VOID) {
             takeGround.test(amount);
         } else {
-            deposit(player, item, stack.getType(), amount, vanillaCouldPickUp, takeGround);
+            deposit(player, item, stack.getType(), amount, vanillaCouldPickUp, false, takeGround);
         }
     }
 
@@ -187,11 +167,11 @@ public class NexusPickupListener implements Listener {
             return;
         }
 
-        // Spigot lacks the attempt event. Once all vetoes have run, cancel insertion and
+        // A later attempt listener can veto. Once all vetoes have run, cancel insertion and
         // replace the entity stack so CraftBukkit can safely restore its original stack reference.
         if (action == Action.DEPOSIT && runsAfterPickupListeners() && canAttempt(player, item)) {
             int amount = Math.addExact(stack.getAmount(), remaining);
-            deposit(player, item, stack.getType(), amount, true, handled -> {
+            deposit(player, item, stack.getType(), amount, true, false, handled -> {
                 if (event.isCancelled() || !sameDrop(player, item, stack)) return false;
                 event.setCancelled(true);
                 if (handled == amount) item.remove();
@@ -244,14 +224,14 @@ public class NexusPickupListener implements Listener {
             return;
         }
 
-        deposit(player, item, pickup.stack().getType(), pickup.amount(), true, handled -> {
+        deposit(player, item, pickup.stack().getType(), pickup.amount(), true, true, handled -> {
             consume(pickup, after, handled, ground);
             return true;
         });
     }
 
     private void deposit(Player player, Item item, Material material, int amount, boolean vanillaCouldPickUp,
-                         IntPredicate consume) {
+                         boolean fromInventory, IntPredicate consume) {
         UUID uuid = player.getUniqueId();
         int requested = plugin.getNexusAcceptedDepositAmount(uuid, material, amount);
         boolean cullOverflow = vanillaCouldPickUp && shouldCullOverflow(player, uuid);
@@ -261,9 +241,10 @@ public class NexusPickupListener implements Listener {
             if (!cullOverflow || !consume.test(amount)) return;
             culled = amount;
         } else {
-            var transfer = plugin.getStorageManager().transfer(uuid, material.name(), requested, -1,
-                "pickup " + item.getUniqueId() + " in " + item.getWorld().getName(),
-                accepted -> consume.test(cullOverflow ? amount : accepted) ? accepted : 0);
+            var transfer = plugin.getStorageManager().pickup(player, material.name(), requested,
+                "pickup " + item.getUniqueId() + " world=" + item.getWorld().getUID()
+                    + " at " + item.getLocation().toVector() + " before=" + amount + " cull=" + cullOverflow,
+                accepted -> consume.test(cullOverflow ? amount : accepted) ? accepted : 0, item, fromInventory);
             acceptedAmount = transfer.accepted();
             culled = cullOverflow && acceptedAmount > 0 ? amount - acceptedAmount : 0;
         }

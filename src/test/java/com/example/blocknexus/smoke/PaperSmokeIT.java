@@ -472,7 +472,7 @@ class PaperSmokeIT {
         }
     }
 
-    private static void stopServer(Process server) throws Exception {
+    static void stopServer(Process server) throws Exception {
         try {
             if (server.isAlive()) {
                 var console = server.outputWriter();
@@ -485,7 +485,7 @@ class PaperSmokeIT {
         }
     }
 
-    private static Path requiredFile(String key) {
+    static Path requiredFile(String key) {
         String value = System.getProperty(key);
         assertNotNull(value, "Set -D" + key + " to an absolute file path");
         Path path = Path.of(value).toAbsolutePath().normalize();
@@ -493,19 +493,19 @@ class PaperSmokeIT {
         return path;
     }
 
-    private static String java() {
+    static String java() {
         String binary = File.separatorChar == '\\' ? "java.exe" : "java";
         return Path.of(System.getProperty("java.home"), "bin", binary).toString();
     }
 
-    private static Process start(Path run, Path log, List<String> command) throws IOException {
+    static Process start(Path run, Path log, List<String> command) throws IOException {
         var process = new ProcessBuilder(command).directory(run.toFile()).redirectErrorStream(true)
             .redirectOutput(log.toFile());
         process.environment().remove("PAPER_DEFAULT_CENTRAL_REPOSITORY");
         return process.start();
     }
 
-    private static void stop(Process process) throws InterruptedException {
+    static void stop(Process process) throws InterruptedException {
         if (!process.isAlive()) return;
         process.destroy();
         if (!process.waitFor(5, TimeUnit.SECONDS)) {
@@ -514,14 +514,14 @@ class PaperSmokeIT {
         }
     }
 
-    private static void await(Path log, String marker, Duration timeout, Process server, Process... clients)
+    static void await(Path log, String marker, Duration timeout, Process server, Process... clients)
         throws IOException, InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         do {
             String report = Files.readString(log);
             assertFalse(report.contains(FAILURE), () -> logs(log));
             if (report.contains(marker)) return;
-            if (!server.isAlive() || (clients.length > 0 && !clients[0].isAlive())) break;
+            if (!server.isAlive() || java.util.Arrays.stream(clients).anyMatch(client -> !client.isAlive())) break;
             Thread.sleep(100);
         } while (System.nanoTime() < deadline);
         fail("Missing " + marker + " in " + log + "\n" + logs(log));
@@ -540,7 +540,7 @@ class PaperSmokeIT {
         return combined.toString();
     }
 
-    private static void warmPaperCache(Path run) throws IOException {
+    static void warmPaperCache(Path run) throws IOException {
         String cache = System.getProperty("blocknexus.test.paperCache");
         if (cache == null) return;
         for (String folder : List.of("cache", "libraries", "versions")) {
@@ -564,7 +564,7 @@ class PaperSmokeIT {
         }
     }
 
-    private static Path clientArguments(Path run, Path geyser, int port) throws IOException {
+    static Path clientArguments(Path run, Path geyser, int port) throws IOException {
         String classpath;
         try (var files = Files.walk(run.resolve("libraries"))) {
             var libraries = files.filter(path -> path.toString().endsWith(".jar"))
@@ -596,7 +596,7 @@ class PaperSmokeIT {
         }
     }
 
-    private static void addClass(JarOutputStream jar, Class<?> type) throws IOException {
+    static void addClass(JarOutputStream jar, Class<?> type) throws IOException {
         String resource = type.getName().replace('.', '/') + ".class";
         jar.putNextEntry(new JarEntry(resource));
         try (var bytes = type.getResourceAsStream("/" + resource)) {

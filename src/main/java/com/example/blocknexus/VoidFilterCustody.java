@@ -1,7 +1,6 @@
 package com.example.blocknexus;
 
 import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -70,12 +69,12 @@ final class VoidFilterCustody {
             output.writeUTF(entry.state().name());
             output.write(entry.serialized().getBytes(StandardCharsets.UTF_8));
         }
-        TransferOutbox.writeAtomically(path(entry), bytes.toByteArray());
+        TransferOutbox.writeAtomically(path(entry), RecoveryRecord.FILTER.encode(bytes.toByteArray()));
         entries.put(entry.id(), entry);
     }
 
     private Entry read(Path file) throws IOException {
-        try (var input = new DataInputStream(Files.newInputStream(file))) {
+        try (var input = RecoveryRecord.FILTER.open(file)) {
             if (input.readInt() != FORMAT) throw new IOException("Unrecognised Void Filter custody record: " + file);
             UUID id = UUID.fromString(input.readUTF());
             UUID player = UUID.fromString(input.readUTF());
@@ -83,7 +82,7 @@ final class VoidFilterCustody {
             String material = input.readUTF();
             int amount = input.readInt();
             State state = State.valueOf(input.readUTF());
-            String serialized = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            String serialized = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(input.readAllBytes())).toString();
             var entry = new Entry(id, player, offer, material, serialized, amount, state);
             if (!file.equals(path(entry)) || amount < 0 || (amount == 0) != serialized.isEmpty()
                 || (state == State.TAKING_OFFER && !offer)

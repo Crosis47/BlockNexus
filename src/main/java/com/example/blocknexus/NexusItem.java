@@ -309,14 +309,10 @@ public final class NexusItem {
     public static boolean isNexusItem(ItemStack item) {
         if (item == null || item.getType() == Material.AIR) return false;
         if (!item.hasItemMeta()) return false;
-        ItemMeta meta = item.getItemMeta();
-
-        if (meta == null) return false;
-
-        // Primary identification: PDC marker (authoritative, regardless of base item type).
-        if (NEXUS_KEY != null && meta.getPersistentDataContainer().has(NEXUS_KEY, PersistentDataType.BYTE)) return true;
-
-        return meta.getPersistentDataContainer().has(PREVIOUS_ITEM_KEY, PersistentDataType.BYTE);
+        // Paper exposes the tags directly, without copying lore and other item metadata.
+        var tags = item.getPersistentDataContainer();
+        return (NEXUS_KEY != null && tags.has(NEXUS_KEY, PersistentDataType.BYTE))
+            || tags.has(PREVIOUS_ITEM_KEY, PersistentDataType.BYTE);
     }
 
 }

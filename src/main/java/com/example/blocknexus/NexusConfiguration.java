@@ -91,7 +91,9 @@ final class NexusConfiguration {
     }
 
     record Settings(YamlConfiguration yaml, NexusTrackingManager.TrackingMode mode, NexusCapacity capacity,
-                    boolean voidFilter, int blocksPerBin, Set<Material> blacklist, Set<Material> serverMaterials,
+                    boolean voidFilter, int blocksPerBin, int menuTransfersPerTick, int menuTransferBudgetMillis,
+                    int worldSaveIntervalTicks,
+                    Set<Material> blacklist, Set<Material> serverMaterials,
                     Map<Integer, Material> serverNodes, Map<Integer, Material> playerFallbackNodes) {}
 
     private record WorldGroup(List<String> worlds, Map<String, Boolean> permissions) {}
@@ -354,6 +356,13 @@ final class NexusConfiguration {
 
         boolean voidFilter = requireType(yaml, VOID_FILTER_ENABLED, Boolean.class);
         int blocksPerBin = yaml.getInt("nexus.blocks-per-bin", -1);
+        int menuLimit = requireType(yaml, "nexus.menu-transfers-per-tick", Integer.class);
+        if (menuLimit < 0) throw new ValidationProblem("nexus.menu-transfers-per-tick must be nonnegative");
+        int budget = requireType(yaml, "nexus.menu-transfer-budget-ms", Integer.class);
+        if (budget < 0) throw new ValidationProblem("nexus.menu-transfer-budget-ms must be nonnegative");
+        int interval = requireType(yaml, "nexus.world-save-interval-ticks", Integer.class);
+        if (interval < 20 || interval > 100)
+            throw new ValidationProblem("nexus.world-save-interval-ticks must be between 20 and 100");
         Set<Material> blacklist = Set.copyOf(parseMaterials(yaml, "compatibility.storage-blacklist"));
         List<Material> configured = parseMaterials(yaml, "tracking.server-bins.materials");
         Map<Integer, Material> nodes = new LinkedHashMap<>();
@@ -371,7 +380,7 @@ final class NexusConfiguration {
             if (slot < NexusTrackingManager.PERSONAL_NODE_LIMIT) playerFallbackNodes.put(slot, material);
         }
         return new Settings(yaml, parseTrackingMode(yaml), NexusCapacity.from(yaml), voidFilter,
-            blocksPerBin <= 0 ? -1 : blocksPerBin, blacklist, Set.copyOf(seen),
+            blocksPerBin <= 0 ? -1 : blocksPerBin, menuLimit, budget, interval, blacklist, Set.copyOf(seen),
             Collections.unmodifiableMap(nodes), Collections.unmodifiableMap(playerFallbackNodes));
     }
 

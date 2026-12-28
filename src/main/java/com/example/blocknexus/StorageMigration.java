@@ -103,8 +103,9 @@ final class StorageMigration {
         throws IOException, InvalidConfigurationException, SQLException {
         Path stateFile = plugin.getDataFolder().toPath().resolve(STATE_FILE);
         ActiveStorage active = ActiveStorage.read(stateFile);
+        var custody = outbox.filterCustody();
         recoverTransfers(plugin, active, destination, outbox);
-        recoverFilterCustody(plugin, active, destination, outbox.filterCustody());
+        recoverFilterCustody(plugin, active, destination, custody);
         if (active == null) {
             try (Connection conn = destination.openConnection()) {
                 createDatasetTable(conn, destination);
@@ -169,9 +170,13 @@ final class StorageMigration {
             TransferPersistence.ensureSchema(connection, original.tableOptions());
             TransferPersistence.requireTransactionalTables(connection, original.type());
         }
-        DurableTransfers.recover(outbox, entry -> {
+        DurableTransfers.recover(outbox, batch -> {
             try (Connection connection = original.openExistingConnection()) {
-                TransferPersistence.commit(connection, original.type(), entry);
+                TransferPersistence.verifyBatch(connection, batch);
+            }
+        }, entry -> {
+            try (Connection connection = original.openExistingConnection()) {
+                TransferPersistence.replay(connection, original.type(), entry);
             }
         });
     }

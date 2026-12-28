@@ -672,7 +672,8 @@ public final class NexusPlacementListener implements Listener {
                 // Pots accept the actual held stack. Sneak-use can still place against the pot.
                 event.setCancelled(true);
             } else if ((event.useItemInHand() != Event.Result.DENY || event.useInteractedBlock() != Event.Result.DENY)
-                && !observeUse(player, held, interactionLocation(event))) {
+                && !observeUse(player, held, interactionLocation(event),
+                    event.getClickedBlock() == null ? player.getLocation() : event.getClickedBlock().getLocation())) {
                 event.setCancelled(true);
             }
         }
@@ -746,7 +747,7 @@ public final class NexusPlacementListener implements Listener {
             + block.getX() + "," + block.getY() + "," + block.getZ();
     }
 
-    private boolean observeUse(Player player, HeldNexus held, String context) {
+    private boolean observeUse(Player player, HeldNexus held, String context, org.bukkit.Location target) {
         held.lastUseTick = placementTick;
         if (held.delivering) return false;
         reconcileUse(player, held);
@@ -754,7 +755,7 @@ public final class NexusPlacementListener implements Listener {
         if (!held.displayed.equals(state)) return false;
         if (state.gameMode() == GameMode.CREATIVE) return true;
         plugin.settleBinUse(player, state.ledger().bin());
-        held.itemUse = plugin.getStorageManager().reservePlacementUse(player.getUniqueId(), state.ledger(), context);
+        held.itemUse = plugin.getStorageManager().reservePlacementUse(player.getUniqueId(), state.ledger(), context, target);
         return held.itemUse != null;
     }
 
@@ -766,7 +767,7 @@ public final class NexusPlacementListener implements Listener {
         if (held == null) return;
         var target = event.getRightClicked();
         if ((target instanceof ItemFrame frame && empty(frame.getItem())) || target instanceof Allay
-            || target instanceof ArmorStand || !observeUse(player, held, "placement use on entity " + target.getUniqueId())) {
+            || target instanceof ArmorStand || !observeUse(player, held, "placement use on entity " + target.getUniqueId(), target.getLocation())) {
             event.setCancelled(true);
         }
     }
@@ -815,7 +816,12 @@ public final class NexusPlacementListener implements Listener {
         Player player = event.getPlayer();
         HeldNexus held = accepted.held();
         boolean used = !event.isCancelled() && event.canBuild();
-        if (accepted.use() != null) plugin.getStorageManager().settlePlacementUse(accepted.use(), used);
+        if (accepted.use() != null) {
+            var blocks = event instanceof org.bukkit.event.block.BlockMultiPlaceEvent multi
+                ? multi.getReplacedBlockStates().stream().map(org.bukkit.block.BlockState::getLocation).toList()
+                : java.util.List.of(event.getBlockPlaced().getLocation());
+            plugin.getStorageManager().settlePlacementUse(accepted.use(), used, null, blocks);
+        }
         held.delivering = false;
         held.lastUseTick = placementTick;
         if (!used || accepted.use() == null) return;
@@ -1063,7 +1069,7 @@ public final class NexusPlacementListener implements Listener {
         held.amount = 0;
         boolean spawned = !event.isCancelled();
         if (spawned) entity.setItemStack(new ItemStack(drop.material()));
-        plugin.getStorageManager().settlePlacementUse(drop.use(), spawned);
+        plugin.getStorageManager().settlePlacementUse(drop.use(), spawned, entity, java.util.List.of());
         held.delivering = false;
         refreshSoon(drop.player());
     }

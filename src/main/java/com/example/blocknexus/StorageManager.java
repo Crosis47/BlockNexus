@@ -5,6 +5,10 @@ import com.example.blocknexus.NexusPlugin.AdminScope;
 import com.example.blocknexus.NexusTrackingManager.TrackingMode;
 import com.example.blocknexus.VoidFilterCustody.State;
 import org.bukkit.Material;
+import org.bukkit.Location;
+import org.bukkit.entity.Item;
+import org.bukkit.World;
+import org.bukkit.entity.Player;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.inventory.ItemStack;
@@ -58,6 +62,8 @@ public class StorageManager {
     private final NetworkedBins networkedBins;
     private final TransferOutbox transferOutbox;
     private final DurableTransfers transfers;
+    private final MinecraftSaves saves;
+    private final Map<DurableTransfers.Observation, Location> placementTargets = new HashMap<>();
     private final VoidFilterCustody filterCustody;
     private final Map<UsePool, DurableTransfers.Observation> reservedUses = new HashMap<>();
     // Accessed on the server thread. Hold these through cache publication, including uncertain commits.
@@ -148,6 +154,11 @@ public class StorageManager {
     private record UsePool(UUID owner, NetworkedBins.Bin bin) {}
 
     StorageManager(JavaPlugin plugin, StorageDatabase database, TransferOutbox transferOutbox) {
+        this(plugin, database, transferOutbox, null);
+    }
+
+    StorageManager(JavaPlugin plugin, StorageDatabase database, TransferOutbox transferOutbox, MinecraftSaves saves) {
+        this.saves = saves;
         this.plugin = plugin;
         this.database = database;
         this.transferOutbox = transferOutbox;
@@ -429,7 +440,24 @@ public class StorageManager {
 
     DurableTransfers.Result transfer(UUID player, NetworkedBins.Bin bin, int requested, int bindingSlot, String context,
                                      IntUnaryOperator effect) {
-        return transfer(player, bin, requested, bindingSlot, context, effect, null);
+        return transfer(player, bin, requested, bindingSlot, context, effect, null, null, null);
+    }
+
+    DurableTransfers.Result transfer(Player player, String material, int requested, int bindingSlot, String context,
+                                     IntUnaryOperator effect) {
+        return transfer(player, networkBin(player.getUniqueId(), material), requested, bindingSlot, context, effect);
+    }
+
+    DurableTransfers.Result transfer(Player player, NetworkedBins.Bin bin, int requested, int bindingSlot, String context,
+                                     IntUnaryOperator effect) {
+        return transfer(player.getUniqueId(), bin, requested, bindingSlot, context, effect, null, player, null);
+    }
+
+    DurableTransfers.Result pickup(Player player, String material, int requested, String context,
+                                   IntUnaryOperator effect, Item ground, boolean fromInventory) {
+        UUID owner = player.getUniqueId();
+        return transfer(owner, networkBin(owner, material), requested, -1, context, effect, null,
+            fromInventory ? player : null, ground);
     }
 
     DurableTransfers.Result transferAdmin(AdminScope scope, UUID target, String material, int requested, int bindingSlot,
@@ -438,7 +466,8 @@ public class StorageManager {
         var bin = new NetworkedBins.Bin(scope.worldGroup(), scope.mode(), material);
         var audit = new TransferOutbox.AdminAudit(actor, System.currentTimeMillis());
         String context = (requested < 0 ? "admin withdrawal by " : "admin offer by ") + actor.uuid();
-        return transfer(target, bin, requested, bindingSlot, context, effect, audit);
+        return transfer(target, bin, requested, bindingSlot, context, effect, audit,
+            saves == null ? null : saves.player(actor.uuid()), null);
     }
 
     DurableTransfers.Result recordNodeBinding(AdminScope scope, UUID target, int slot, Material material, AdminActor actor) {
@@ -460,7 +489,8 @@ public class StorageManager {
     }
 
     private DurableTransfers.Result transfer(UUID player, NetworkedBins.Bin bin, int requested, int bindingSlot,
-                                             String context, IntUnaryOperator effect, TransferOutbox.AdminAudit audit) {
+                                             String context, IntUnaryOperator effect, TransferOutbox.AdminAudit audit,
+                                             Player source, Item ground) {
         if (!org.bukkit.Bukkit.isPrimaryThread()) throw new IllegalStateException("Nexus inventory transfer off server thread");
         UsePool pool = usePool(player, bin);
         if (databaseExecutor.isShutdown() || !transfers.accepting() || reservedUses.containsKey(pool)
@@ -482,10 +512,22 @@ public class StorageManager {
             ? (int) Math.min(requested, (long) Integer.MAX_VALUE - previous)
             : -(int) Math.min(-(long) requested, networkedBins.available(player, bin));
         if (change == 0 && bindingSlot < 0) return DurableTransfers.Result.unchanged();
+        if (source != null && change != 0) {
+            int count = source.getInventory().all(Material.valueOf(bin.material())).values().stream()
+                .mapToInt(ItemStack::getAmount).sum();
+            var cursor = source.getItemOnCursor();
+            context += " inventory-before=" + count + " cursor=" + cursor.getType() + "x" + cursor.getAmount();
+        }
         var entry = transferOutbox.entry(player, bin, networkedBins.networkId(player, bin), previous + change,
             change, bindingSlot, context, audit);
-        return change == 0 ? transfers.record(entry, this::publishTransfer)
-            : transfers.apply(entry, effect, this::publishTransfer);
+        if (change == 0) return transfers.record(entry, this::publishTransfer);
+        if (source == null && ground == null) return transfers.apply(entry, effect, this::publishTransfer);
+        if (ground == null) return transfers.applyInventory(entry, effect, this::publishTransfer,
+            () -> saves.inventory(source.getUniqueId()));
+        return transfers.apply(entry, effect, this::publishTransfer, () -> {
+            if (source != null) saves.inventory(source.getUniqueId());
+            return saves.item(ground, MinecraftSaves.Cause.PICKUP);
+        });
     }
 
     DurableTransfers.Observation reserveCraftUpgrade(String group, UUID player, int slots, String token) {
@@ -494,11 +536,18 @@ public class StorageManager {
     }
 
     DurableTransfers.Result settleCraftUpgrade(DurableTransfers.Observation attempt, boolean delivered) {
+        return settleCraftUpgrade(attempt, delivered, null);
+    }
+
+    DurableTransfers.Result settleCraftUpgrade(DurableTransfers.Observation attempt, boolean delivered, Item droppedItem) {
         return transfers.finish(attempt, delivered ? 1 : 0, entry -> {
             if (entry.change() == 0) return;
             NodeLayout key = upgradeCacheKey(entry.bin().worldGroup(), entry.player());
             upgradeSlotsCache.put(key, entry.balance());
             slotRevisions.merge(key, 1L, Long::sum);
+        }, saves == null ? null : () -> {
+            saves.inventory(attempt.plan().player());
+            return droppedItem == null ? CompletableFuture.completedFuture(null) : saves.item(droppedItem, MinecraftSaves.Cause.CRAFT_DROP);
         });
     }
 
@@ -522,22 +571,38 @@ public class StorageManager {
     }
 
     DurableTransfers.Observation reservePlacementUse(UUID player, PlacementLedger ledger, String context) {
+        return reservePlacementUse(player, ledger, context, null);
+    }
+
+    DurableTransfers.Observation reservePlacementUse(UUID player, PlacementLedger ledger, String context, Location target) {
         var bin = ledger.bin();
         UsePool pool = new UsePool(ledger.network() == null ? player : ledger.network(), bin);
         if (databaseExecutor.isShutdown() || reservedUses.containsKey(pool) || changingNetworks.contains(pool)
             || placementAmount(player, ledger) < 1) return null;
         int remaining = networkedBins.own(player, bin) - 1;
+        if (saves != null && target == null) target = saves.player(player).getLocation();
+        World world = target == null ? null : target.getWorld();
+        if (world != null) context += " world=" + world.getUID();
         var entry = transferOutbox.entry(player, bin, ledger.network(), remaining, -1, -1, context);
         var reservation = transfers.observe(entry);
+        if (reservation != null && world != null) placementTargets.put(reservation, target);
         if (reservation != null) reservedUses.put(pool, reservation);
         return reservation;
     }
 
     DurableTransfers.Result settlePlacementUse(DurableTransfers.Observation reservation, boolean used) {
+        return settlePlacementUse(reservation, used, null, List.of());
+    }
+
+    DurableTransfers.Result settlePlacementUse(DurableTransfers.Observation reservation, boolean used,
+                                                Item drop, List<Location> blocks) {
         var plan = reservation.plan();
         UsePool pool = new UsePool(plan.network() == null ? plan.player() : plan.network(), plan.bin());
         if (!reservedUses.remove(pool, reservation)) throw new IllegalStateException("Missing Nexus placement reservation");
-        return transfers.finish(reservation, used ? 1 : 0, this::publishTransfer);
+        Location target = placementTargets.remove(reservation);
+        return transfers.finish(reservation, used ? 1 : 0, this::publishTransfer,
+            saves == null ? null : () -> drop != null ? saves.item(drop, MinecraftSaves.Cause.DROP)
+                : saves.blocks(blocks.isEmpty() ? List.of(target) : blocks));
     }
 
     private UsePool usePool(UUID player, NetworkedBins.Bin bin) {
@@ -811,6 +876,7 @@ public class StorageManager {
         try {
             filterCustody.save(entry.withState(State.DELIVERING));
             int moved = deliver.applyAsInt(entry.amount());
+            if (moved > 0 && saves != null) saves.inventory(entry.player());
             filterCustody.finishDelivery(entry, moved);
             return moved;
         } catch (IOException | RuntimeException failure) {
@@ -862,6 +928,7 @@ public class StorageManager {
             if (sample != null) {
                 filterCustody.save(write.custody.withState(State.TAKING_OFFER));
                 takeOffer.run();
+                if (saves != null) saves.inventory(player);
             }
             filterCustody.save(write.custody);
         } catch (IOException | RuntimeException failure) {
@@ -1502,7 +1569,8 @@ public class StorageManager {
         var completion = new CompletableFuture<NetworkedBins.Result>();
         try {
             databaseExecutor.execute(() -> {
-                Status outcome = persistNetworkChange(change, token, binding, main, validate);
+                Status outcome = transfers.requiresReplay() ? Status.UNAVAILABLE
+                    : persistNetworkChange(change, token, binding, main, validate);
                 try {
                     main.execute(() -> {
                         changingNetworks.removeAll(pools);
@@ -1939,6 +2007,7 @@ public class StorageManager {
     }
 
     public void close() {
+        if (saves != null) saves.close();
         databaseExecutor.shutdown();
         List.copyOf(trashFilterWrites.values()).forEach(TrashFilterWrite::cancel);
         var cleanup = new Thread(this::finishClose, "BlockNexus-Transfer-Shutdown");

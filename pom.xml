@@ -22,19 +22,12 @@
     <mockito.version>5.19.0</mockito.version>
     <sqlite.jdbc.version>3.46.0.1</sqlite.jdbc.version>
     <mariadb.jdbc.version>4.0.0</mariadb.jdbc.version>
-    <!--
-      Spigot API dependency coordinates.
-      Mojang/Spigot naming has changed over time, so keep these configurable.
-    -->
-    <spigot.repo.url>https://hub.spigotmc.org/nexus/content/repositories/snapshots/</spigot.repo.url>
-    <spigot.groupId>org.spigotmc</spigot.groupId>
-    <spigot.artifactId>spigot-api</spigot.artifactId>
-    <spigot.version>26.1.1-R0.1-SNAPSHOT</spigot.version>
+    <paper.version>${minecraft.api.version}-R0.1-SNAPSHOT</paper.version>
   </properties>
   <repositories>
     <repository>
-      <id>spigotmc-snapshots</id>
-      <url>${spigot.repo.url}</url>
+      <id>papermc</id>
+      <url>https://repo.papermc.io/repository/maven-public/</url>
     </repository>
     <repository>
       <id>multiverse</id>
@@ -47,9 +40,9 @@
   </repositories>
   <dependencies>
     <dependency>
-      <groupId>${spigot.groupId}</groupId>
-      <artifactId>${spigot.artifactId}</artifactId>
-      <version>${spigot.version}</version>
+      <groupId>io.papermc.paper</groupId>
+      <artifactId>paper-api</artifactId>
+      <version>${paper.version}</version>
       <scope>provided</scope>
     </dependency>
     <dependency>

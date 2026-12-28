@@ -35,6 +35,22 @@ nexus:
   # release picked-up overflow instead of keeping it in inventory/on the ground.
   blocks-per-bin: -1
 
+  # Server-wide personal menu shift deposits and withdrawals started per tick.
+  # 0 keeps immediate clicks. Try 2 to spread bursts across ticks.
+  # One request per player may wait up to 10 ticks. Keep the menu open.
+  menu-transfers-per-tick: 0
+
+  # Optional when menu-transfers-per-tick is positive. 0 disables this timer.
+  # Stop starting more requests this tick once this many milliseconds have
+  # elapsed since the first start. Existing saves always finish. Try 18.
+  menu-transfer-budget-ms: 0
+
+  # Legacy key for pickup, placement and drop chunk checkpoints. No world saves.
+  # 20 to 100 ticks. Larger values reduce checkpoint frequency during sustained use
+  # but delay ordered database writes and can leave more items to reconcile
+  # after a crash. First checkpoints and urgent crafting drops still run promptly.
+  world-save-interval-ticks: 20
+
   void-filter:
     # Controls both the filter menu and automatic filtering of pickups.
     enabled: true

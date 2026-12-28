@@ -1,6 +1,6 @@
 # Block Nexus
 
-Block Nexus is a Paper and Spigot plugin for storing building blocks outside normal inventory space. Players can bind blocks to nodes, withdraw them, deposit pickups automatically, place them directly into the world, or connect their nodes to other players' Nexus Node Networks.
+Block Nexus is a Paper plugin for storing building blocks outside normal inventory space. Players can bind blocks to nodes, withdraw them, deposit pickups automatically, place them directly into the world, or connect their nodes to other players' Nexus Node Networks.
 
 ## Features
 
@@ -20,7 +20,7 @@ Block Nexus is a Paper and Spigot plugin for storing building blocks outside nor
 ## Requirements
 
 - Maven and a JDK that can compile the plugin for Java 21. The Minecraft server may require a newer Java runtime.
-- The plugin declares Minecraft API 1.21.11 and compiles against Spigot API 26.1.1-R0.1-SNAPSHOT. Use a tested server combination below when pack delivery is required.
+- The plugin declares Minecraft API 1.21.11 and compiles against Paper API 1.21.11-R0.1-SNAPSHOT. Use a tested server combination below when pack delivery is required.
 
 ### Release compatibility
 
@@ -28,7 +28,6 @@ Block Nexus is a Paper and Spigot plugin for storing building blocks outside nor
 | --- | --- | --- |
 | Minecraft 26.3, Paper 26.3 build 227 | Eclipse Temurin 26.0.2.1 | Java 26.3 protocol client verified offers, exact downloads, and required-pack rejection with direct, reverse-proxied HTTP, and external hosting tested. |
 | Minecraft 26.3, Paper 26.3 build 227 with Geyser-Spigot 2.12.1 build 1313 | Eclipse Temurin 26.0.2.1 | Bedrock 1.26.60 protocol client (2225) received pack 1.0.2 and the matching pack stack. Geyser enforced pack refusal. |
-| Minecraft 1.21.11, Spigot build 4598 | Eclipse Temurin 26.0.2.1 | Plugin startup, exact Java ZIP over embedded HTTP, and conditional GET. In-game pack offers and Geyser on Spigot were untested. |
 
 This matrix records pack protocol tests. Graphical clients, standalone Geyser, Floodgate, Minecraft connection proxies, public HTTPS routes, and other Minecraft, server, Java or Geyser combinations are unverified for this release. The Java ZIP declares resource pack formats 75 through 97.1. A matching format is separate from server and plugin compatibility.
 
@@ -152,9 +151,7 @@ If a player has a Nexus and the `blocknexus.autodeposit` permission, picked-up t
 
 In Creative, the Nexus voids those pickups just like the Void Filter. They do not count toward storage or deposit totals.
 
-On Paper, eligible blocks go straight from the ground into the Nexus, including during placement mode and with a full inventory. Bukkit pickup listeners can veto the amount the Nexus would take. If a node fills up, Minecraft can pick up the remaining blocks separately unless overflow culling is enabled.
-
-On Spigot, at least one block must fit in your inventory. Block Nexus can deposit directly once other pickup listeners have run. If a plugin can still veto the pickup, Block Nexus waits for Minecraft to finish and checks the result on the next tick. The Void Filter, Creative voiding, and overflow culling require room for at least one item from the stack.
+Eligible blocks go straight from the ground into the Nexus, including during placement mode and with a full inventory. Bukkit pickup listeners can veto the amount the Nexus would take. If a node fills up, Minecraft can pick up the remaining blocks separately unless overflow culling is enabled.
 
 - In player mode, the material must already be bound to one of that player's Nodes.
 - In server mode, the material must be listed in `tracking.server-bins.materials`.
@@ -336,15 +333,37 @@ If all tables are dropped from the recorded database, Block Nexus recreates them
 
 ### Pending item transfers
 
+New `.intent`, `.ready` and `.filter` records carry a versioned CRC32C checksum. This build also reads earlier formats. Use the matching plugin JAR for offline recovery. Older builds cannot read new records, so finish recovery before downgrading. On checksum failure or disagreement between an intent and a ready record, keep the files intact and preserve the database and Minecraft saves. Compare them with a consistent backup before attempting repairs. See [recovery record integrity](docs/durable-transfer-phase-4.md).
+
+Startup also checks that pending stock movements agree with the original database balance for each player, mode, world group and material. A **replay balance mismatch** stops recovery. Preserve the original database and all pending files, including earlier records. Confirm the correct dataset and compare the complete sequence with the saved player and world state before attempting any repair. See [replay checks and save verification](docs/durable-transfer-phase-5.md).
+
 Player deposits, withdrawals, auto-deposits, and placement record their effects under `plugins/BlockNexus/transfer-outbox/`. One background writer commits each completed transfer, its network or lifetime accounting, and any new node binding in one database transaction. If the database is unavailable, completed records stay in the outbox and replay in order on startup against the original database. Include the outbox and `storage-state.yml` with consistent storage backups. MySQL and MariaDB transfer tables use InnoDB.
 
-An abrupt process stop can interrupt Minecraft's item or world update while an inventory effect is still unconfirmed. The plugin keeps that intent and suspends startup replay rather than guessing how many items moved. With the Minecraft server stopped, list the unconfirmed intents using the plugin JAR.
+Block Nexus saves the affected player's data and checks for a fresh marker in the player file. Player data must be accessible in the primary world's `playerdata` or `players/data` folder. See the [player save and recovery notes](docs/durable-transfer-phase-3.md) before using custom player storage.
+
+Block Nexus no longer requests full world saves. For ground pickups, placements and drops it asks Paper's internal Moonrise chunk system to persist the affected chunks. The plugin requires compatible Paper internals at startup. A detected checkpoint failure keeps the intent for reconciliation and suspends transfers. Disk waits can still add tick latency.
+
+The existing `nexus.world-save-interval-ticks` key now controls the spacing of ordinary chunk checkpoints. Its default is 20 ticks. Raising it delays database settlement and can leave more unresolved transfers after a crash. See [chunk persistence and compatibility](docs/durable-transfer-phase-16.md).
+
+For inventory-only transfers, Block Nexus writes a temporary recovery file. The file becomes replayable only after the actual movement and player save are verified. On Linux, the planned transfer's temporary file can be written alongside the intent. On Windows NTFS, small transfer files may use an extra cluster while outstanding to reduce write latency. Heavy simultaneous transfers can still exceed a tick's 50 ms budget. See the [coordinated write results](docs/durable-transfer-phase-12.md), [per-click timings](docs/durable-transfer-phase-11.md), [Ubuntu measurements](docs/durable-transfer-phase-10.md), [Windows measurements](docs/durable-transfer-phase-9.md) and [Paper checkpoint notes](docs/durable-transfer-phase-8.md).
+
+To spread bursts of personal-menu shift deposits and withdrawals across ticks, set `nexus.menu-transfers-per-tick` in `plugins/BlockNexus/config.yml`. The default `0` keeps immediate clicks. A value of `2` allows two starts per server tick across all players. One request per player can wait up to ten ticks. Keep the menu open and wait for the result before clicking again. Excess clicks can be refused. See [menu pacing and its throughput cost](docs/durable-transfer-phase-13.md).
+
+With a positive count limit, `nexus.menu-transfer-budget-ms` can also defer the next request when the first one takes longer than expected. The timer defaults to `0` (off). It never interrupts a save. See [elapsed time and overload tests](docs/durable-transfer-phase-14.md).
+
+If a pending inventory effect cannot be confirmed, Block Nexus stops advancing the transfer cursor at that operation. Later completed effects remain in the outbox for ordered replay. Do not repeat those item movements. Queued network membership changes behind the unresolved operation are rejected and can be requested again after recovery.
+
+After an interrupted player save, the next login can produce a `.review` file in the outbox. It describes items on the cursor or in a crafting grid at the checkpoint. Compare the file with the surviving inventory, drops and any outstanding transfer or filter records before manually restoring missing items. Block Nexus never issues items from these snapshots. Keep the file with the incident record and avoid compensating the same item twice.
+
+An abrupt process stop can also leave an inventory effect unconfirmed. Block Nexus keeps the intent and suspends startup replay until you reconcile it. With the Minecraft server stopped, list the unconfirmed intents using the plugin JAR.
 
 ```powershell
 java -cp plugins/BlockNexus-1.0.0.jar com.example.blocknexus.TransferRecovery plugins/BlockNexus
 ```
 
 Back up the player and world data, the active database, and the outbox. Compare the listed operation with the surviving inventory or world state. To resolve an intent, run the same command with its filename and the number of items that actually moved. For an effect that never happened, use `0`. Start the server on the original storage settings to replay the result. A hard stop can also roll back Minecraft world or player saves independently of the SQL ledger. Restore those data sources together when recovering from a server backup.
+
+For a crafted upgrade, report `1` for a confirmed delivery or `0` for a confirmed non-delivery. If startup reports a transfer **behind cursor**, the database already recorded a later operation from that writer. The older transfer's outcome cannot be inferred from the cursor. Startup stops and keeps the evidence. Preserve the files and original database for review. Do not lower the cursor or delete records to force startup. If the outcome cannot be established, restore a consistent backup of all affected data together.
 
 The same command lists unconfirmed Void Filter handoffs as `.filter` records. For `TAKING_OFFER`, report how many items left the cursor. For `DELIVERING`, report how many items reached the player. Block Nexus keeps any amount still owed for collection. Unconfirmed handoffs pause that player's filter edits until reconciled. An edit with an uncertain SQL result is checked against the original database during restart, before switching storage or applying a scheduled reset.
 
@@ -366,7 +385,7 @@ storage:
 
 ### MariaDB
 
-Paper and Spigot resolve the pinned MariaDB Connector/J and SQLite JDBC libraries declared in `plugin.yml`. A first start with an empty server library cache needs repository access. Later starts can use the verified JARs in the server's `libraries/` directory offline. The default MariaDB TLS mode is `verify-full`.
+Paper resolves the pinned MariaDB Connector/J and SQLite JDBC libraries declared in `plugin.yml`. A first start with an empty server library cache needs repository access. Later starts can use the verified JARs in the server's `libraries/` directory offline. The default MariaDB TLS mode is `verify-full`.
 
 ```yaml
 storage:

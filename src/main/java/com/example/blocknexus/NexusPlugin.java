@@ -98,7 +98,7 @@ public class NexusPlugin extends JavaPlugin {
             this.transferOutbox = new TransferOutbox(TransferOutbox.directory(getDataFolder().toPath()));
             transferOutbox.acquire();
             enderChestReset = StorageMigration.prepare(this, storageDatabase, transferOutbox);
-            this.storageManager = new StorageManager(this, storageDatabase, transferOutbox);
+            this.storageManager = new StorageManager(this, storageDatabase, transferOutbox, new MinecraftSaves(this));
             this.nexusTrackingManager = new NexusTrackingManager(this, storageDatabase, storageManager.databaseWriter());
         } catch (Throwable t) {
             getLogger().severe("Failed to initialize storage; disabling Block Nexus.");
@@ -270,6 +270,7 @@ public class NexusPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (nexusGUI != null) nexusGUI.cancelMenuTransfers();
         pendingPackNotices.clear();
         try {
             if (nexusUpgradeListener != null) nexusUpgradeListener.finishPendingUpgrades();
@@ -477,12 +478,25 @@ public class NexusPlugin extends JavaPlugin {
         }
     }
 
+    int worldSaveIntervalTicks() {
+        return configuration.settings().worldSaveIntervalTicks();
+    }
+
+    int menuTransfersPerTick() {
+        return configuration.settings().menuTransfersPerTick();
+    }
+
+    int menuTransferBudgetMillis() {
+        return configuration.settings().menuTransferBudgetMillis();
+    }
+
     long menuRevision() {
         return menuRevision;
     }
 
     public boolean reloadGui() {
         menuRevision++;
+        if (nexusGUI != null) nexusGUI.cancelMenuTransfers();
         bedrockMenuTransitions.cancelAll();
         for (Player player : getServer().getOnlinePlayers()) {
             var view = player.getOpenInventory();
@@ -800,7 +814,7 @@ public class NexusPlugin extends JavaPlugin {
         UUID uuid = player.getUniqueId();
         int requested = getNexusAcceptedDepositAmount(uuid, material, offered);
         if (requested <= 0) return;
-        var transfer = storageManager.transfer(uuid, material.name(), requested, -1, "SmartPack inventory absorption", accepted -> {
+        var transfer = storageManager.transfer(player, material.name(), requested, -1, "SmartPack inventory absorption", accepted -> {
             int remaining = accepted;
             for (int slot = 0; slot < produced.length && remaining > 0; slot++) {
                 if (produced[slot] == 0) continue;
@@ -850,7 +864,7 @@ public class NexusPlugin extends JavaPlugin {
         }
         var bin = state.ledger().bin();
         int requested = acceptedDepositAmount(storageManager.getAmount(bin.mode(), bin.worldGroup(), playerId, bin.material()), offered);
-        storageManager.transfer(playerId, bin, requested, -1, "placement inventory absorption",
+        storageManager.transfer(player, bin, requested, -1, "placement inventory absorption",
             accepted -> removeLoosePlacementBlocks(inventory, contents, material, accepted));
     }
 

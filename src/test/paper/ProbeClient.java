@@ -48,7 +48,7 @@ public final class ProbeClient {
         var done = new CountDownLatch(1);
         var session = ClientNetworkSessionFactory.factory()
             .setAddress("127.0.0.1", Integer.parseInt(args[0]))
-            .setProtocol(new MinecraftProtocol("NexusProbe")).create();
+            .setProtocol(new MinecraftProtocol(args.length > 1 ? args[1] : "NexusProbe")).create();
         var gestures = new CreativeGestures();
         var crafts = new CraftGestures();
         var placement = new PlacementGestures();

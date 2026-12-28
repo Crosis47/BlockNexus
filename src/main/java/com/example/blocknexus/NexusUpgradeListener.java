@@ -229,8 +229,9 @@ public final class NexusUpgradeListener implements Listener {
         Runnable clearDeliveredToken = findDelivery(craft);
         var storage = plugin.getStorageManager();
         if (!craft.click.isCancelled() && consumed && clearDeliveredToken != null) {
-            var transfer = storage.settleCraftUpgrade(craft.reservation, true);
             clearDeliveredToken.run();
+            var transfer = storage.settleCraftUpgrade(craft.reservation, true,
+                craft.drop);
             String group = craft.reservation.plan().bin().worldGroup();
             plugin.syncNexusItemsToStoredSlots(owner, group);
             transfer.committed().thenRun(() -> {

@@ -53,12 +53,16 @@ final class NexusMenuOperations {
                                  String description, IntUnaryOperator removeItems) {
         UUID owner = player.getUniqueId();
         int requested = plugin.getNexusAcceptedDepositAmount(owner, material, items);
-        return plugin.getStorageManager().transfer(owner, material.name(), requested, bindingSlot, description, removeItems);
+        return plugin.getStorageManager().transfer(player, material.name(), requested, bindingSlot, description, removeItems);
     }
 
     DurableTransfers.Result withdraw(Player player, Material material, int requested) {
         int capacity = getMaxWithdrawAmount(player, material, requested);
-        return plugin.getStorageManager().transfer(player.getUniqueId(), material.name(), -capacity, -1,
+        return withdrawWithinCapacity(player, material, capacity);
+    }
+
+    private DurableTransfers.Result withdrawWithinCapacity(Player player, Material material, int capacity) {
+        return plugin.getStorageManager().transfer(player, material.name(), -capacity, -1,
             "inventory withdrawal", accepted -> deliverWithdrawal(player, material, accepted));
     }
 
@@ -91,7 +95,7 @@ final class NexusMenuOperations {
             return new Withdrawn(withdraw(player, material, Math.min(material.getMaxStackSize(), stored)));
         }
         int capacity = getMaxWithdrawAmount(player, material, stored);
-        return capacity == 0 ? new InventoryFull() : new Withdrawn(withdraw(player, material, capacity));
+        return capacity == 0 ? new InventoryFull() : new Withdrawn(withdrawWithinCapacity(player, material, capacity));
     }
 
     AdminWithdrawal withdrawAdminNode(Player player, AdminScope scope, UUID owner, Material material) {
@@ -178,23 +182,24 @@ final class NexusMenuOperations {
     static int getMaxWithdrawAmount(Player player, Material material, int available) {
         if (player == null || material == null || available <= 0) return 0;
 
-        return Math.min(available, getInventoryCapacity(player, new ItemStack(material)));
+        return inventoryCapacity(player, new ItemStack(material), available);
     }
 
-    static int getInventoryCapacity(Player player, ItemStack template) {
+    static boolean fits(Player player, ItemStack template) {
+        return inventoryCapacity(player, template, template.getAmount()) >= template.getAmount();
+    }
+
+    static int inventoryCapacity(Player player, ItemStack template, int limit) {
         int capacity = 0;
-        int maxStack = Math.min(template.getMaxStackSize(), player.getInventory().getMaxStackSize());
-        for (ItemStack stack : player.getInventory().getStorageContents()) {
+        var inventory = player.getInventory();
+        int maxStack = Math.min(template.getMaxStackSize(), inventory.getMaxStackSize());
+        for (ItemStack stack : inventory.getStorageContents()) {
             if (stack == null || stack.getType() == Material.AIR) {
                 capacity += maxStack;
-                continue;
+            } else if (template.isSimilar(stack)) {
+                capacity += Math.max(0, maxStack - stack.getAmount());
             }
-            if (!template.isSimilar(stack)) continue;
-
-            int room = maxStack - stack.getAmount();
-            if (room > 0) {
-                capacity += room;
-            }
+            if (capacity >= limit) return limit;
         }
 
         return capacity;
@@ -205,7 +210,9 @@ final class NexusMenuOperations {
 
         int remaining = acceptedAmount;
         int removed = 0;
-        ItemStack[] contents = player.getInventory().getStorageContents();
+        var inventory = player.getInventory();
+        ItemStack[] contents = inventory.getStorageContents();
+        var changed = new java.util.BitSet(contents.length);
         for (int slot = 0; slot < contents.length && remaining > 0; slot++) {
             ItemStack stack = contents[slot];
             if (stack == null || stack.getType() != material || !plugin.isNexusStorableItem(stack)) continue;
@@ -214,16 +221,14 @@ final class NexusMenuOperations {
             removed += taken;
             remaining -= taken;
 
-            if (taken >= stack.getAmount()) {
-                contents[slot] = null;
-            } else {
-                ItemStack updated = stack.clone();
-                updated.setAmount(stack.getAmount() - taken);
-                contents[slot] = updated;
-            }
+            contents[slot] = remainder(stack, taken);
+            changed.set(slot);
         }
 
-        player.getInventory().setStorageContents(contents);
+        // Finish validation and cloning before making the first custody change.
+        for (int slot = changed.nextSetBit(0); slot >= 0; slot = changed.nextSetBit(slot + 1)) {
+            inventory.setItem(slot, contents[slot]);
+        }
         return removed;
     }
 
